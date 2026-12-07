@@ -43,7 +43,7 @@ KINDROID_API_KEY=kn_your_key_here
 
 ### 2. Install the Mod & Whitelist Localhost HTTP
 
-1. Place **`ConanKindroidBridge.pak`** in:
+1. Copy **`mod/ConanKindroidBridge.pak`** from this repo into:
    ```text
    <DedicatedServer>\ConanSandbox\Mods\ConanKindroidBridge.pak
    ```
