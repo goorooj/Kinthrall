@@ -1,0 +1,139 @@
+"""Pydantic data models for the conan_kindroid_bridge middleware service."""
+
+from __future__ import annotations
+
+import math
+import time
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class ThrallMode(str, Enum):
+    """High-level behavioral state for a Kindroid-linked Conan Exiles thrall."""
+
+    FOLLOW = "FOLLOW"
+    GUARD = "GUARD"
+    AUTONOMOUS = "AUTONOMOUS"
+
+
+class CombatTargetPolicy(str, Enum):
+    """Combat targeting policy passed to UE5 Behavior Tree / Blackboard."""
+
+    HOSTILE = "Hostile"
+    PASSIVE = "Passive"
+    CLEAR = "Clear"
+
+
+class Position(BaseModel):
+    """Unreal Engine world-space coordinate (100 UE units ≈ 1 meter)."""
+
+    x: float
+    y: float
+    z: float
+
+    def distance_to(self, other: Position) -> float:
+        """Compute 3D Euclidean distance in Unreal Engine units."""
+        return math.sqrt(
+            (self.x - other.x) ** 2
+            + (self.y - other.y) ** 2
+            + (self.z - other.z) ** 2
+        )
+
+    def distance_2d(self, other: Position) -> float:
+        """Compute horizontal (XY) Euclidean distance in Unreal Engine units."""
+        return math.hypot(self.x - other.x, self.y - other.y)
+
+    def step_toward(self, target: Position, max_step: float) -> tuple[Position, bool]:
+        """Advance toward *target* by up to *max_step* UE units.
+
+        Returns ``(new_position, arrived)``.
+        """
+        dist = self.distance_to(target)
+        if dist <= max_step or dist == 0.0:
+            return target.model_copy(), True
+
+        ratio = max_step / dist
+        new_pos = Position(
+            x=round(self.x + (target.x - self.x) * ratio, 2),
+            y=round(self.y + (target.y - self.y) * ratio, 2),
+            z=round(self.z + (target.z - self.z) * ratio, 2),
+        )
+        return new_pos, False
+
+    def format_short(self) -> str:
+        """Compact coordinate string for prompts and logs."""
+        return f"({self.x:.0f}, {self.y:.0f}, {self.z:.0f})"
+
+
+class ThrallRecord(BaseModel):
+    """Persistent state record for a single registered Kindroid thrall."""
+
+    thrall_id: str
+    thrall_name: str
+    kin_id: str
+    owner_steam_id: str = ""
+    mode: ThrallMode = ThrallMode.GUARD
+    current_pos: Position = Field(
+        default_factory=lambda: Position(x=0.0, y=0.0, z=0.0)
+    )
+    target_pos: Position | None = None
+    target_location_name: str | None = None
+    equipped_weapon: str = "Fists"
+    inventory: list[str] = Field(default_factory=list)
+    combat_target: str = CombatTargetPolicy.HOSTILE.value
+    nearby_players_count: int = 0
+    conversation_turns: dict[str, int] = Field(default_factory=dict)
+    conversation_cooldown_until: dict[str, float] = Field(default_factory=dict)
+    last_human_chat_ts: float = 0.0
+    last_active_ts: float = Field(default_factory=time.time)
+
+
+class ActionCommand(BaseModel):
+    """Structured output parsed from a Kindroid AI reply."""
+
+    chat_text: str = ""
+    mode: ThrallMode | None = None
+    move_target: Position | str | None = None
+    equip_item: str | None = None
+    combat_target: str | None = None
+    raw_response: str = ""
+
+
+InboxEventType = Literal[
+    "PLAYER_CHAT",
+    "KIN_REGISTER",
+    "KIN_UNREGISTER",
+    "COMBAT_ALERT",
+    "STATE_SYNC",
+    "PLAYER_PROXIMITY_UPDATE",
+]
+
+
+class InboxEvent(BaseModel):
+    """Event emitted by the Conan Exiles UE5 server mod into ``inbox.json``."""
+
+    event_type: InboxEventType
+    thrall_id: str | None = None
+    timestamp: float = Field(default_factory=time.time)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+OutboxCommandType = Literal[
+    "SPAWN_OR_TELEPORT",
+    "LOCAL_CHAT",
+    "SET_MODE",
+    "MOVE_TO",
+    "EQUIP_WEAPON",
+    "SET_TARGET",
+]
+
+
+class OutboxCommand(BaseModel):
+    """Command queued by Python into ``outbox.json`` for the UE5 server mod."""
+
+    command_type: OutboxCommandType
+    thrall_id: str
+    timestamp: float = Field(default_factory=time.time)
+    payload: dict[str, Any] = Field(default_factory=dict)

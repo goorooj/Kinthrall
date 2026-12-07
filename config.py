@@ -1,0 +1,139 @@
+"""Configuration loading and structured logging setup for conan_kindroid_bridge."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+SERVICE_NAME = "conan_kindroid_bridge"
+
+
+@dataclass(slots=True)
+class BridgeConfig:
+    """Runtime settings loaded from environment variables / ``.env``."""
+
+    kindroid_api_key: str
+    kindroid_api_url: str = "https://api.kindroid.ai/v1/send-message"
+    ipc_dir: Path = Path("./ipc")
+    registry_path: Path = Path("./kin_registry.json")
+    key_vault_path: Path = Path("./player_api_keys.json")
+    locations_path: Path = Path("./locations.json")
+    log_dir: Path = Path("./logs")
+    log_level: str = "INFO"
+
+    # Timing & simulation parameters
+    heartbeat_interval_sec: float = 900.0
+    travel_tick_sec: float = 5.0
+    travel_speed_units_per_sec: float = 450.0
+
+    # Kin-to-Kin proximity chat & anti-loop guardrails
+    kin_chat_radius_units: float = 3000.0
+    kin_chat_max_turns: int = 5
+    kin_chat_cooldown_sec: float = 300.0
+    human_chat_reset_window_sec: float = 120.0
+
+    # Kindroid API pacing & IPC watcher fallback interval
+    kin_api_cooldown_sec: float = 6.0
+    ipc_poll_interval_sec: float = 0.5
+
+    # Optional localhost HTTP bridge (used by UE5 Start Http Request)
+    http_bridge_enabled: bool = True
+    http_bridge_host: str = "127.0.0.1"
+    http_bridge_port: int = 8765
+
+    @classmethod
+    def from_env(cls, env_file: Path | str | None = None) -> BridgeConfig:
+        """Load configuration from ``.env`` (if present) and process environment."""
+        if env_file is not None:
+            load_dotenv(dotenv_path=env_file, override=False)
+        else:
+            load_dotenv(override=False)
+
+        base_dir = Path(__file__).resolve().parent
+
+        def _resolve_path(env_var: str, default_rel: str) -> Path:
+            raw = os.getenv(env_var, default_rel).strip()
+            p = Path(raw)
+            return p if p.is_absolute() else (base_dir / p).resolve()
+
+        return cls(
+            kindroid_api_key=os.getenv("KINDROID_API_KEY", "").strip(),
+            kindroid_api_url=os.getenv(
+                "KINDROID_API_URL", "https://api.kindroid.ai/v1/send-message"
+            ).strip(),
+            ipc_dir=_resolve_path("IPC_DIR", "./ipc"),
+            registry_path=_resolve_path("REGISTRY_PATH", "./kin_registry.json"),
+            key_vault_path=_resolve_path("KEY_VAULT_PATH", "./player_api_keys.json"),
+            locations_path=_resolve_path("LOCATIONS_PATH", "./locations.json"),
+            log_dir=_resolve_path("LOG_DIR", "./logs"),
+            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
+            heartbeat_interval_sec=float(os.getenv("HEARTBEAT_INTERVAL_SEC", "900")),
+            travel_tick_sec=float(os.getenv("TRAVEL_TICK_SEC", "5.0")),
+            travel_speed_units_per_sec=float(
+                os.getenv("TRAVEL_SPEED_UNITS_PER_SEC", "450.0")
+            ),
+            kin_chat_radius_units=float(os.getenv("KIN_CHAT_RADIUS_UNITS", "3000.0")),
+            kin_chat_max_turns=int(os.getenv("KIN_CHAT_MAX_TURNS", "5")),
+            kin_chat_cooldown_sec=float(os.getenv("KIN_CHAT_COOLDOWN_SEC", "300.0")),
+            human_chat_reset_window_sec=float(
+                os.getenv("HUMAN_CHAT_RESET_WINDOW_SEC", "120.0")
+            ),
+            kin_api_cooldown_sec=float(os.getenv("KIN_API_COOLDOWN_SEC", "6.0")),
+            ipc_poll_interval_sec=float(os.getenv("IPC_POLL_INTERVAL_SEC", "0.5")),
+            http_bridge_enabled=os.getenv("HTTP_BRIDGE_ENABLED", "true").strip().lower()
+            in ("1", "true", "yes", "on"),
+            http_bridge_host=os.getenv("HTTP_BRIDGE_HOST", "127.0.0.1").strip(),
+            http_bridge_port=int(os.getenv("HTTP_BRIDGE_PORT", "8765")),
+        )
+
+
+def configure_logging(log_dir: Path, log_level: str = "INFO") -> logging.Logger:
+    """Configure root logging with a rotating file handler and console output."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f"{SERVICE_NAME}.log"
+
+    level = getattr(logging, log_level.upper(), logging.INFO)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S%z",
+    )
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+
+    # Clear existing handlers to avoid duplicate output if re-configured
+    for existing in list(root_logger.handlers):
+        root_logger.removeHandler(existing)
+        try:
+            existing.close()
+        except Exception:
+            pass
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(level)
+    console_handler.setFormatter(formatter)
+
+    file_handler = RotatingFileHandler(
+        filename=log_file,
+        maxBytes=5 * 1024 * 1024,  # 5 MB per file
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(level)
+    file_handler.setFormatter(formatter)
+
+    root_logger.addHandler(console_handler)
+    root_logger.addHandler(file_handler)
+
+    # Reduce third-party library noise
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("watchdog").setLevel(logging.WARNING)
+
+    return logging.getLogger(SERVICE_NAME)

@@ -1,0 +1,920 @@
+"""24/7 World Engine: event handling, virtual travel simulator, Kin-to-Kin router, and idle heartbeat."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable
+
+from config import BridgeConfig
+from ipc_bridge import IPCBridge
+from key_vault import KeyVault
+from kindroid_client import KindroidAPIError, KindroidClient
+from models import (
+    ActionCommand,
+    InboxEvent,
+    OutboxCommand,
+    Position,
+    ThrallMode,
+    ThrallRecord,
+)
+from parser import build_system_prompt, parse_action_response
+from registry import KinRegistry, LocationDirectory
+
+logger = logging.getLogger("conan_kindroid_bridge.world_engine")
+
+
+@dataclass(slots=True)
+class PromptJob:
+    """Queued asynchronous prompt bound for a specific registered Kin."""
+
+    thrall_id: str
+    prompt: str
+    source: str = "event"
+
+
+def current_time_of_day(now: datetime | None = None) -> str:
+    """Return a human-readable Exiled Lands time-of-day label."""
+    dt = now or datetime.now()
+    hour = dt.hour
+    if 5 <= hour < 8:
+        return "Dawn"
+    if 8 <= hour < 12:
+        return "Morning"
+    if 12 <= hour < 15:
+        return "Midday"
+    if 15 <= hour < 18:
+        return "Afternoon"
+    if 18 <= hour < 21:
+        return "Dusk"
+    if 21 <= hour < 24:
+        return "Night"
+    return "Late Night"
+
+
+class WorldEngine:
+    """Always-on 24/7 AI brain coordinating all registered Kindroid thralls."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        registry: KinRegistry,
+        locations: LocationDirectory,
+        kindroid: KindroidClient,
+        ipc_bridge: IPCBridge,
+        *,
+        key_vault: KeyVault | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self.registry = registry
+        self.locations = locations
+        self.kindroid = kindroid
+        self.ipc_bridge = ipc_bridge
+        self.key_vault = key_vault
+        self._clock = clock
+
+        self._prompt_queue: asyncio.Queue[PromptJob] = asyncio.Queue()
+        self._in_flight_tasks: set[asyncio.Task[Any]] = set()
+        self._stop_event = asyncio.Event()
+
+    def request_stop(self) -> None:
+        """Signal all background loops to terminate cleanly."""
+        self._stop_event.set()
+
+    # ------------------------------------------------------------------
+    # Prompt queuing & execution
+    # ------------------------------------------------------------------
+
+    def enqueue_prompt(
+        self,
+        thrall_id: str,
+        prompt: str,
+        *,
+        source: str = "event",
+    ) -> None:
+        """Enqueue an awareness/dialogue prompt for background Kindroid dispatch."""
+        self._prompt_queue.put_nowait(
+            PromptJob(thrall_id=thrall_id, prompt=prompt, source=source)
+        )
+
+    async def process_prompt_job(self, job: PromptJob) -> ActionCommand | None:
+        """Build system context, call Kindroid, parse tags, apply state & route output."""
+        thrall = self.registry.get(job.thrall_id)
+        if thrall is None:
+            logger.debug("Ignoring prompt for unregistered thrall_id=%s", job.thrall_id)
+            return None
+
+        nearby_pairs = self.registry.find_nearby(
+            thrall.current_pos,
+            self.config.kin_chat_radius_units,
+            exclude_thrall_id=thrall.thrall_id,
+        )
+        nearby_names = [peer.thrall_name for peer, _ in nearby_pairs]
+        loc_desc = self.locations.describe_position(thrall.current_pos)
+
+        full_message = build_system_prompt(
+            thrall,
+            job.prompt,
+            location_label=loc_desc,
+            nearby_kins=nearby_names,
+            known_locations=self.locations.names,
+            time_of_day=current_time_of_day(),
+        )
+
+        logger.info(
+            "Dispatching %s prompt to %s (thrall_id=%s, kin_id=%s)",
+            job.source,
+            thrall.thrall_name,
+            thrall.thrall_id,
+            thrall.kin_id,
+        )
+
+        effective_api_key: str | None = None
+        if self.key_vault is not None:
+            effective_api_key = self.key_vault.resolve_key(
+                owner_id=thrall.owner_steam_id,
+                thrall_id=thrall.thrall_id,
+                default=self.kindroid.api_key,
+            )
+
+        try:
+            raw_reply = await self.kindroid.send_message(
+                thrall.kin_id, full_message, api_key=effective_api_key
+            )
+        except KindroidAPIError as exc:
+            logger.error(
+                "Kindroid call failed for %s (%s): %s",
+                thrall.thrall_name,
+                thrall.thrall_id,
+                exc,
+            )
+            return None
+        except Exception:
+            logger.exception(
+                "Unexpected error calling Kindroid for %s (%s)",
+                thrall.thrall_name,
+                thrall.thrall_id,
+            )
+            return None
+
+        action = parse_action_response(raw_reply)
+        await self.apply_action_command(thrall, action)
+        return action
+
+    async def prompt_dispatcher_loop(self) -> None:
+        """Consume queued prompts and dispatch them concurrently (serialized per Kin)."""
+        logger.info("Prompt dispatcher loop started.")
+        while not self._stop_event.is_set():
+            try:
+                job = await asyncio.wait_for(self._prompt_queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+
+            task = asyncio.create_task(
+                self._run_job_wrapper(job),
+                name=f"prompt-{job.thrall_id}-{job.source}",
+            )
+            self._in_flight_tasks.add(task)
+            task.add_done_callback(self._in_flight_tasks.discard)
+
+        # Drain any in-flight Kindroid calls briefly during shutdown
+        if self._in_flight_tasks:
+            logger.info(
+                "Waiting for %d in-flight Kindroid task(s) to settle...",
+                len(self._in_flight_tasks),
+            )
+            await asyncio.gather(*list(self._in_flight_tasks), return_exceptions=True)
+
+    async def _run_job_wrapper(self, job: PromptJob) -> None:
+        try:
+            await self.process_prompt_job(job)
+        finally:
+            self._prompt_queue.task_done()
+
+    async def drain_prompts(self, *, max_cycles: int = 50) -> int:
+        """Process all currently queued (and transitively triggered) prompts synchronously.
+
+        Primarily intended for deterministic simulations and tests.
+        """
+        processed = 0
+        while not self._prompt_queue.empty() and processed < max_cycles:
+            job = self._prompt_queue.get_nowait()
+            try:
+                await self.process_prompt_job(job)
+                processed += 1
+            finally:
+                self._prompt_queue.task_done()
+        return processed
+
+    # ------------------------------------------------------------------
+    # UE5 Inbox Event Handling
+    # ------------------------------------------------------------------
+
+    async def handle_event(self, event: InboxEvent) -> None:
+        """Route a single ``InboxEvent`` from ``inbox.json``."""
+        etype = event.event_type
+        payload = event.payload
+        now = self._clock()
+
+        if etype == "KIN_REGISTER":
+            self._handle_kin_register(event, now)
+        elif etype == "KIN_UNREGISTER":
+            self._handle_kin_unregister(event)
+        elif etype == "STATE_SYNC":
+            self._handle_state_sync(event, now)
+        elif etype == "PLAYER_PROXIMITY_UPDATE":
+            await self._handle_player_proximity_update(event)
+        elif etype == "PLAYER_CHAT":
+            self._handle_player_chat(event, now)
+        elif etype == "COMBAT_ALERT":
+            self._handle_combat_alert(event, now)
+        else:
+            logger.warning("Unhandled inbox event type: %s", etype)
+
+    def _resolve_event_thrall_id(self, event: InboxEvent) -> str | None:
+        return event.thrall_id or event.payload.get("thrall_id")
+
+    @staticmethod
+    def _parse_inventory_items(raw: Any) -> list[str]:
+        """Normalize an inventory payload (list or comma-separated string) into clean item names."""
+        if isinstance(raw, list):
+            items = [str(x).strip() for x in raw]
+        elif isinstance(raw, str):
+            items = [part.strip() for part in raw.split(",")]
+        else:
+            return []
+        return [
+            item
+            for item in items
+            if item and not item.startswith("XX_")
+        ]
+
+    def _handle_kin_register(self, event: InboxEvent, now: float) -> None:
+        p = event.payload
+        thrall_id = self._resolve_event_thrall_id(event)
+        kin_id = str(p.get("kin_id", "")).strip()
+        if not thrall_id or not kin_id:
+            logger.warning("KIN_REGISTER missing thrall_id or kin_id: %r", event)
+            return
+
+        existing = self.registry.get(thrall_id)
+        pos_data = p.get("current_pos") or p.get("pos")
+        current_pos = (
+            Position.model_validate(pos_data)
+            if isinstance(pos_data, dict)
+            else (
+                existing.current_pos
+                if existing is not None
+                else Position(x=0.0, y=0.0, z=0.0)
+            )
+        )
+
+        raw_mode = str(p.get("mode", existing.mode.value if existing else "GUARD")).upper()
+        try:
+            mode = ThrallMode(raw_mode)
+        except ValueError:
+            mode = ThrallMode.GUARD
+
+        raw_api_key = str(p.get("api_key", "")).strip()
+        owner_id = str(
+            p.get("owner_steam_id")
+            or p.get("owner_id")
+            or (existing.owner_steam_id if existing else "")
+        ).strip()
+
+        record = ThrallRecord(
+            thrall_id=thrall_id,
+            thrall_name=str(
+                p.get("thrall_name")
+                or (existing.thrall_name if existing else f"Thrall-{thrall_id}")
+            ),
+            kin_id=kin_id,
+            owner_steam_id=owner_id,
+            mode=mode,
+            current_pos=current_pos,
+            target_pos=existing.target_pos if existing else None,
+            target_location_name=existing.target_location_name if existing else None,
+            equipped_weapon=str(
+                p.get("equipped_weapon")
+                or (existing.equipped_weapon if existing else "Fists")
+            ),
+            inventory=(
+                self._parse_inventory_items(p["inventory"])
+                if "inventory" in p
+                else (list(existing.inventory) if existing else [])
+            ),
+            combat_target=str(
+                p.get("combat_target")
+                or (existing.combat_target if existing else "Hostile")
+            ),
+            nearby_players_count=int(
+                p.get(
+                    "nearby_players_count",
+                    existing.nearby_players_count if existing else 0,
+                )
+            ),
+            conversation_turns=dict(existing.conversation_turns) if existing else {},
+            conversation_cooldown_until=(
+                dict(existing.conversation_cooldown_until) if existing else {}
+            ),
+            last_human_chat_ts=existing.last_human_chat_ts if existing else 0.0,
+            last_active_ts=now,
+        )
+        self.registry.upsert(record, persist=True)
+        if raw_api_key and self.key_vault is not None:
+            self.key_vault.set_key(
+                api_key=raw_api_key,
+                owner_id=record.owner_steam_id,
+                thrall_id=record.thrall_id,
+                persist=True,
+            )
+        logger.info(
+            "Registered Kin thrall_id=%s name=%r kin_id=%s at %s",
+            record.thrall_id,
+            record.thrall_name,
+            record.kin_id,
+            record.current_pos.format_short(),
+        )
+
+    def _handle_kin_unregister(self, event: InboxEvent) -> None:
+        thrall_id = self._resolve_event_thrall_id(event)
+        if not thrall_id:
+            logger.warning("KIN_UNREGISTER missing thrall_id: %r", event)
+            return
+        removed = self.registry.remove(thrall_id, persist=False)
+        if removed is None:
+            logger.info("KIN_UNREGISTER ignored; thrall_id=%s not registered.", thrall_id)
+            return
+        # Clean up stale conversation counters on remaining thralls
+        for peer in self.registry.all():
+            peer.conversation_turns.pop(thrall_id, None)
+            peer.conversation_cooldown_until.pop(thrall_id, None)
+        self.registry.save()
+        logger.info(
+            "Unregistered Kin thrall_id=%s name=%r",
+            removed.thrall_id,
+            removed.thrall_name,
+        )
+
+    def _handle_state_sync(self, event: InboxEvent, now: float) -> None:
+        thrall_id = self._resolve_event_thrall_id(event)
+        if not thrall_id:
+            return
+        thrall = self.registry.get(thrall_id)
+        if thrall is None:
+            logger.debug("STATE_SYNC for unknown thrall_id=%s ignored.", thrall_id)
+            return
+
+        p = event.payload
+        if "nearby_players_count" in p:
+            thrall.nearby_players_count = max(0, int(p["nearby_players_count"]))
+
+        # Only accept physical UE5 coordinates when the actor is loaded near players
+        # (or when force_pos is explicitly requested) so hibernated virtual travel isn't overwritten.
+        pos_data = p.get("current_pos") or p.get("pos")
+        if isinstance(pos_data, dict) and (
+            thrall.nearby_players_count > 0 or bool(p.get("force_pos", False))
+        ):
+            thrall.current_pos = Position.model_validate(pos_data)
+
+        if "equipped_weapon" in p and p["equipped_weapon"]:
+            thrall.equipped_weapon = str(p["equipped_weapon"])
+        if "inventory" in p:
+            thrall.inventory = self._parse_inventory_items(p["inventory"])
+        if "mode" in p:
+            try:
+                thrall.mode = ThrallMode(str(p["mode"]).upper())
+            except ValueError:
+                pass
+        if "combat_target" in p and p["combat_target"]:
+            thrall.combat_target = str(p["combat_target"])
+
+        thrall.last_active_ts = now
+        self.registry.save()
+
+    async def _handle_player_proximity_update(self, event: InboxEvent) -> None:
+        thrall_id = self._resolve_event_thrall_id(event)
+        if not thrall_id:
+            return
+        thrall = self.registry.get(thrall_id)
+        if thrall is None:
+            logger.debug(
+                "PLAYER_PROXIMITY_UPDATE for unknown thrall_id=%s ignored.", thrall_id
+            )
+            return
+
+        p = event.payload
+        new_count = max(0, int(p.get("nearby_players_count", p.get("count", 0))))
+        prev_count = thrall.nearby_players_count
+        thrall.nearby_players_count = new_count
+        self.registry.save()
+
+        logger.info(
+            "Proximity update for %s (%s): nearby_players %d -> %d",
+            thrall.thrall_name,
+            thrall.thrall_id,
+            prev_count,
+            new_count,
+        )
+
+        # Player just entered this Kin's sector -> emit single SPAWN_OR_TELEPORT sync packet
+        if prev_count == 0 and new_count > 0:
+            sync_cmd = OutboxCommand(
+                command_type="SPAWN_OR_TELEPORT",
+                thrall_id=thrall.thrall_id,
+                payload={
+                    "thrall_name": thrall.thrall_name,
+                    "pos": thrall.current_pos.model_dump(),
+                    "mode": thrall.mode.value,
+                    "equipped_weapon": thrall.equipped_weapon,
+                    "combat_target": thrall.combat_target,
+                    "target_pos": (
+                        thrall.target_pos.model_dump()
+                        if thrall.target_pos is not None
+                        else None
+                    ),
+                },
+            )
+            await self.ipc_bridge.emit_for_thrall(thrall, [sync_cmd])
+            logger.info(
+                "Emitted SPAWN_OR_TELEPORT for %s at %s (mode=%s, weapon=%s)",
+                thrall.thrall_name,
+                thrall.current_pos.format_short(),
+                thrall.mode.value,
+                thrall.equipped_weapon,
+            )
+
+    def _handle_player_chat(self, event: InboxEvent, now: float) -> None:
+        p = event.payload
+        player_name = str(p.get("player_name", "Exile"))
+        message = str(p.get("message", p.get("text", ""))).strip()
+        if not message:
+            return
+
+        recipients: list[ThrallRecord] = []
+        explicit_id = self._resolve_event_thrall_id(event)
+        if explicit_id:
+            target = self.registry.get(explicit_id)
+            if target is not None:
+                recipients.append(target)
+        elif isinstance(p.get("pos"), dict):
+            origin = Position.model_validate(p["pos"])
+            radius = float(p.get("radius", self.config.kin_chat_radius_units))
+            recipients = [
+                rec for rec, _ in self.registry.find_nearby(origin, radius)
+            ]
+        else:
+            recipients = [
+                rec for rec in self.registry.all() if rec.nearby_players_count > 0
+            ]
+
+        if not recipients:
+            logger.debug("PLAYER_CHAT had no matching thralls in range.")
+            return
+
+        for thrall in recipients:
+            if "inventory" in p:
+                thrall.inventory = self._parse_inventory_items(p["inventory"])
+            if "equipped_weapon" in p and p["equipped_weapon"]:
+                thrall.equipped_weapon = str(p["equipped_weapon"])
+            if "thrall_name" in p and p["thrall_name"]:
+                thrall.thrall_name = str(p["thrall_name"]).strip()
+            thrall.last_human_chat_ts = now
+            # Human speaking breaks AI-to-AI anti-loop caps for this thrall
+            self._reset_all_pairs_for_thrall(thrall)
+            self.enqueue_prompt(
+                thrall.thrall_id,
+                f'[Local player {player_name} says]: "{message}"',
+                source="player_chat",
+            )
+        self.registry.save()
+
+    def _handle_combat_alert(self, event: InboxEvent, now: float) -> None:
+        thrall_id = self._resolve_event_thrall_id(event)
+        if not thrall_id:
+            return
+        thrall = self.registry.get(thrall_id)
+        if thrall is None:
+            return
+
+        p = event.payload
+        attacker = str(p.get("attacker", "Unknown enemy"))
+        hp_pct = p.get("hp_percent", p.get("hp"))
+        enemies = p.get("nearby_enemies", [])
+        details = str(p.get("details", "")).strip()
+
+        parts = [f"[COMBAT ALERT]: Under attack by {attacker}."]
+        if hp_pct is not None:
+            parts.append(f"Current HP: {hp_pct}%.")
+        if enemies:
+            parts.append(f"Nearby hostiles: {', '.join(str(e) for e in enemies)}.")
+        if details:
+            parts.append(details)
+        parts.append("React in character and choose weapon/target/stance if needed.")
+
+        thrall.last_active_ts = now
+        self.registry.save()
+        self.enqueue_prompt(thrall.thrall_id, " ".join(parts), source="combat_alert")
+
+    # ------------------------------------------------------------------
+    # Action Application & Outbox Emission
+    # ------------------------------------------------------------------
+
+    async def apply_action_command(
+        self,
+        thrall: ThrallRecord,
+        action: ActionCommand,
+    ) -> list[OutboxCommand]:
+        """Apply parsed Kindroid action tags to persistent state and emit gated UE5 commands."""
+        now = self._clock()
+        thrall.last_active_ts = now
+        outbox_cmds: list[OutboxCommand] = []
+
+        if action.mode is not None:
+            thrall.mode = action.mode
+            if action.mode != ThrallMode.AUTONOMOUS and action.move_target is None:
+                thrall.target_pos = None
+                thrall.target_location_name = None
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="SET_MODE",
+                    thrall_id=thrall.thrall_id,
+                    payload={"mode": action.mode.value},
+                )
+            )
+
+        if action.move_target is not None:
+            dest_pos: Position | None = None
+            dest_name: str | None = None
+            if isinstance(action.move_target, Position):
+                dest_pos = action.move_target
+            else:
+                resolved = self.locations.resolve(action.move_target)
+                if resolved is not None:
+                    dest_name, dest_pos = resolved
+                else:
+                    logger.warning(
+                        "Unknown MOVE location %r requested by %s; ignoring move tag.",
+                        action.move_target,
+                        thrall.thrall_name,
+                    )
+
+            if dest_pos is not None:
+                thrall.target_pos = dest_pos
+                thrall.target_location_name = dest_name
+                outbox_cmds.append(
+                    OutboxCommand(
+                        command_type="MOVE_TO",
+                        thrall_id=thrall.thrall_id,
+                        payload={
+                            "pos": dest_pos.model_dump(),
+                            "location_name": dest_name,
+                        },
+                    )
+                )
+
+        if action.equip_item:
+            thrall.equipped_weapon = action.equip_item
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="EQUIP_WEAPON",
+                    thrall_id=thrall.thrall_id,
+                    payload={"weapon": action.equip_item},
+                )
+            )
+
+        if action.combat_target:
+            thrall.combat_target = action.combat_target
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="SET_TARGET",
+                    thrall_id=thrall.thrall_id,
+                    payload={"target": action.combat_target},
+                )
+            )
+
+        if action.chat_text:
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="LOCAL_CHAT",
+                    thrall_id=thrall.thrall_id,
+                    payload={
+                        "thrall_name": thrall.thrall_name,
+                        "message": action.chat_text,
+                        "pos": thrall.current_pos.model_dump(),
+                    },
+                )
+            )
+
+        self.registry.save()
+        emitted = await self.ipc_bridge.emit_for_thrall(thrall, outbox_cmds)
+
+        # Always route Kin-to-Kin proximity chat in Python (even when 0 players are online)
+        if action.chat_text:
+            self.route_kin_chat(thrall, action.chat_text)
+
+        return emitted
+
+    # ------------------------------------------------------------------
+    # Kin-to-Kin Proximity Router & Anti-Loop Guardrails
+    # ------------------------------------------------------------------
+
+    def _reset_pair_state(self, kin_a: ThrallRecord, kin_b: ThrallRecord) -> None:
+        kin_a.conversation_turns[kin_b.thrall_id] = 0
+        kin_b.conversation_turns[kin_a.thrall_id] = 0
+        kin_a.conversation_cooldown_until.pop(kin_b.thrall_id, None)
+        kin_b.conversation_cooldown_until.pop(kin_a.thrall_id, None)
+
+    def _reset_all_pairs_for_thrall(self, thrall: ThrallRecord) -> None:
+        thrall.conversation_turns.clear()
+        thrall.conversation_cooldown_until.clear()
+        for peer in self.registry.all():
+            if peer.thrall_id != thrall.thrall_id:
+                peer.conversation_turns.pop(thrall.thrall_id, None)
+                peer.conversation_cooldown_until.pop(thrall.thrall_id, None)
+
+    def cleanup_expired_cooldowns(self, now: float | None = None) -> bool:
+        """Reset pair ``conversation_turns`` once a 5-minute cooldown expires."""
+        ts = now if now is not None else self._clock()
+        dirty = False
+        for thrall in self.registry.all():
+            expired_peers = [
+                peer_id
+                for peer_id, until_ts in thrall.conversation_cooldown_until.items()
+                if ts >= until_ts
+            ]
+            for peer_id in expired_peers:
+                thrall.conversation_cooldown_until.pop(peer_id, None)
+                thrall.conversation_turns[peer_id] = 0
+                peer = self.registry.get(peer_id)
+                if peer is not None:
+                    peer.conversation_cooldown_until.pop(thrall.thrall_id, None)
+                    peer.conversation_turns[thrall.thrall_id] = 0
+                logger.info(
+                    "Kin-to-Kin cooldown expired between %s and %s; conversation turns reset.",
+                    thrall.thrall_id,
+                    peer_id,
+                )
+                dirty = True
+        return dirty
+
+    def route_kin_chat(self, speaker: ThrallRecord, chat_text: str) -> list[str]:
+        """Forward ``chat_text`` to all registered Kins within 3000 UE units with anti-loop caps.
+
+        Returns the list of recipient ``thrall_id``s that received the forwarded prompt.
+        """
+        now = self._clock()
+        nearby = self.registry.find_nearby(
+            speaker.current_pos,
+            self.config.kin_chat_radius_units,
+            exclude_thrall_id=speaker.thrall_id,
+        )
+        if not nearby:
+            return []
+
+        forwarded_to: list[str] = []
+        dirty = False
+
+        for listener, dist in nearby:
+            # First check if a previous 5-minute cooldown has already elapsed
+            cooldown_until = max(
+                speaker.conversation_cooldown_until.get(listener.thrall_id, 0.0),
+                listener.conversation_cooldown_until.get(speaker.thrall_id, 0.0),
+            )
+            if cooldown_until > 0.0 and now >= cooldown_until:
+                self._reset_pair_state(speaker, listener)
+                cooldown_until = 0.0
+                dirty = True
+
+            current_turns = max(
+                speaker.conversation_turns.get(listener.thrall_id, 0),
+                listener.conversation_turns.get(speaker.thrall_id, 0),
+            )
+
+            # Anti-loop guardrail: stop forwarding at >= 5 turns and enforce 5-min cooldown
+            if current_turns >= self.config.kin_chat_max_turns:
+                if cooldown_until <= 0.0:
+                    new_until = now + self.config.kin_chat_cooldown_sec
+                    speaker.conversation_cooldown_until[listener.thrall_id] = new_until
+                    listener.conversation_cooldown_until[speaker.thrall_id] = new_until
+                    dirty = True
+                    logger.info(
+                        "Anti-loop cutoff reached (%d turns) for pair (%s, %s); "
+                        "pausing Kin-to-Kin forwarding for %.0fs.",
+                        current_turns,
+                        speaker.thrall_name,
+                        listener.thrall_name,
+                        self.config.kin_chat_cooldown_sec,
+                    )
+                else:
+                    logger.debug(
+                        "Kin-to-Kin pair (%s, %s) in anti-loop cooldown (%.0fs left).",
+                        speaker.thrall_name,
+                        listener.thrall_name,
+                        max(0.0, cooldown_until - now),
+                    )
+                continue
+
+            next_turns = current_turns + 1
+            speaker.conversation_turns[listener.thrall_id] = next_turns
+            listener.conversation_turns[speaker.thrall_id] = next_turns
+            dirty = True
+
+            prompt = f"[Nearby companion {speaker.thrall_name} says]: {chat_text}"
+            self.enqueue_prompt(listener.thrall_id, prompt, source="kin_chat")
+            forwarded_to.append(listener.thrall_id)
+            logger.info(
+                "Routed Kin-to-Kin chat %s -> %s (dist=%.0f, turn=%d/%d)",
+                speaker.thrall_name,
+                listener.thrall_name,
+                dist,
+                next_turns,
+                self.config.kin_chat_max_turns,
+            )
+
+        if dirty:
+            self.registry.save()
+
+        return forwarded_to
+
+    # ------------------------------------------------------------------
+    # Background Loop 1: Virtual Travel & World Simulator (every 5s)
+    # ------------------------------------------------------------------
+
+    def step_virtual_travel(self, dt_sec: float | None = None) -> list[str]:
+        """Advance all hibernated AUTONOMOUS Kins toward their ``target_pos``.
+
+        Returns the list of ``thrall_id``s that reached their destination on this step.
+        """
+        dt = dt_sec if dt_sec is not None else self.config.travel_tick_sec
+        step_dist = self.config.travel_speed_units_per_sec * dt
+        now = self._clock()
+
+        dirty = self.cleanup_expired_cooldowns(now)
+        arrived_ids: list[str] = []
+
+        for thrall in self.registry.all():
+            if (
+                thrall.mode != ThrallMode.AUTONOMOUS
+                or thrall.target_pos is None
+                or thrall.nearby_players_count > 0
+            ):
+                continue
+
+            new_pos, arrived = thrall.current_pos.step_toward(
+                thrall.target_pos, step_dist
+            )
+            thrall.current_pos = new_pos
+            dirty = True
+
+            if arrived:
+                dest_label = thrall.target_location_name or new_pos.format_short()
+                thrall.target_pos = None
+                thrall.target_location_name = None
+                thrall.last_active_ts = now
+                arrived_ids.append(thrall.thrall_id)
+
+                logger.info(
+                    "Virtual travel arrival: %s (%s) reached %s %s",
+                    thrall.thrall_name,
+                    thrall.thrall_id,
+                    dest_label,
+                    new_pos.format_short(),
+                )
+                self.enqueue_prompt(
+                    thrall.thrall_id,
+                    (
+                        f"[World Event]: You have arrived at {dest_label} "
+                        f"{new_pos.format_short()}. Describe your arrival and decide "
+                        "what to do next."
+                    ),
+                    source="travel_arrival",
+                )
+            else:
+                remaining = thrall.current_pos.distance_to(thrall.target_pos)
+                logger.debug(
+                    "Virtual travel step: %s now at %s (%.0f UE units to %s)",
+                    thrall.thrall_name,
+                    new_pos.format_short(),
+                    remaining,
+                    thrall.target_location_name or thrall.target_pos.format_short(),
+                )
+
+        if dirty:
+            self.registry.save()
+
+        return arrived_ids
+
+    async def virtual_travel_loop(self) -> None:
+        """Periodic 5-second virtual travel and cooldown maintenance loop."""
+        logger.info(
+            "Virtual travel loop started (interval=%.1fs, speed=%.0f UE units/s).",
+            self.config.travel_tick_sec,
+            self.config.travel_speed_units_per_sec,
+        )
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=self.config.travel_tick_sec
+                )
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            try:
+                self.step_virtual_travel(self.config.travel_tick_sec)
+            except Exception:
+                logger.exception("Error during virtual travel tick")
+
+    # ------------------------------------------------------------------
+    # Background Loop 2: 24/7 Idle Awareness Heartbeat
+    # ------------------------------------------------------------------
+
+    def run_heartbeat_pass(self, now: float | None = None) -> list[str]:
+        """Wake any registered Kin that has been idle for >= ``HEARTBEAT_INTERVAL_SEC``."""
+        ts = now if now is not None else self._clock()
+        woken_ids: list[str] = []
+        tod = current_time_of_day()
+
+        for thrall in self.registry.all():
+            idle_sec = ts - thrall.last_active_ts
+            if idle_sec < self.config.heartbeat_interval_sec:
+                continue
+
+            loc_desc = self.locations.describe_position(thrall.current_pos)
+            nearby_pairs = self.registry.find_nearby(
+                thrall.current_pos,
+                self.config.kin_chat_radius_units,
+                exclude_thrall_id=thrall.thrall_id,
+            )
+            nearby_str = (
+                ", ".join(peer.thrall_name for peer, _ in nearby_pairs)
+                if nearby_pairs
+                else "no other companions"
+            )
+
+            prompt = (
+                f"[24/7 World Awareness Heartbeat]: It is {tod} in the Exiled Lands. "
+                f"You are currently {loc_desc} {thrall.current_pos.format_short()} "
+                f"in {thrall.mode.value} mode, holding {thrall.equipped_weapon}, with "
+                f"{nearby_str} nearby. You may autonomously choose to travel to a "
+                "landmark, switch mode or weapon, speak to a nearby companion, or "
+                "remain on watch."
+            )
+
+            thrall.last_active_ts = ts
+            self.enqueue_prompt(thrall.thrall_id, prompt, source="idle_heartbeat")
+            woken_ids.append(thrall.thrall_id)
+            logger.info(
+                "Queued 24/7 idle heartbeat for %s (%s) after %.0fs idle",
+                thrall.thrall_name,
+                thrall.thrall_id,
+                idle_sec,
+            )
+
+        if woken_ids:
+            self.registry.save()
+
+        return woken_ids
+
+    async def heartbeat_loop(self) -> None:
+        """Periodic idle heartbeat loop waking inactive Kins every ``HEARTBEAT_INTERVAL_SEC``."""
+        # Check every min(60s, heartbeat_interval_sec) so idle Kins wake promptly
+        check_interval = min(60.0, max(1.0, self.config.heartbeat_interval_sec))
+        logger.info(
+            "24/7 idle heartbeat loop started (heartbeat_interval=%.0fs, poll=%.0fs).",
+            self.config.heartbeat_interval_sec,
+            check_interval,
+        )
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=check_interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            try:
+                self.run_heartbeat_pass()
+            except Exception:
+                logger.exception("Error during idle heartbeat pass")
+
+    # ------------------------------------------------------------------
+    # IPC Event Consumer Loop
+    # ------------------------------------------------------------------
+
+    async def ipc_inbox_loop(self) -> None:
+        """Watch ``inbox.json`` and handle all incoming UE5 events."""
+        logger.info("IPC inbox consumer loop started.")
+        while not self._stop_event.is_set():
+            try:
+                events = await self.ipc_bridge.wait_for_events()
+                for event in events:
+                    await self.handle_event(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Error processing IPC inbox events")

@@ -1,0 +1,549 @@
+"""Offline end-to-end simulation verifying conan_kindroid_bridge without UE5 or live API calls."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from config import BridgeConfig
+from http_bridge import LocalHTTPBridge
+from ipc_bridge import IPCBridge
+from kindroid_client import KindroidClient
+from models import Position, ThrallMode
+from parser import parse_action_response
+from registry import KinRegistry, LocationDirectory, atomic_write_json
+from world_engine import WorldEngine
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("test_simulation")
+
+
+class SimulatedClock:
+    """Controllable wall-clock for deterministic cooldown & heartbeat testing."""
+
+    def __init__(self, start_ts: float = 1_700_000_000.0) -> None:
+        self.now = start_ts
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class MockKindroidClient(KindroidClient):
+    """Deterministic in-memory Kindroid client recording all received prompts."""
+
+    def __init__(self, responder: Any) -> None:
+        super().__init__(api_key="kn_test_mock_key", cooldown_sec=0.0)
+        self._responder = responder
+        self.calls: list[tuple[str, str]] = []
+
+    async def send_message(
+        self, kin_id: str, message: str, *, api_key: str | None = None
+    ) -> str:
+        self.calls.append((kin_id, message))
+        return self._responder(kin_id, message, len(self.calls))
+
+
+def test_action_tag_parser() -> None:
+    """Verify structured tag extraction, coordinate parsing, and clean text stripping."""
+    raw = (
+        'I tighten my grip on the hilt and scan the canyon rim. '
+        '[CHAT: "Hold the ridge, exile! Wolves approach."] '
+        "[MODE: AUTONOMOUS] [MOVE: Sepermeru] "
+        "[EQUIP: Star Metal Bow] [TARGET: Hostile]"
+    )
+    cmd = parse_action_response(raw)
+    assert cmd.chat_text == "Hold the ridge, exile! Wolves approach."
+    assert cmd.mode == ThrallMode.AUTONOMOUS
+    assert cmd.move_target == "Sepermeru"
+    assert cmd.equip_item == "Star Metal Bow"
+    assert cmd.combat_target == "Hostile"
+
+    # Coordinate MOVE parsing + case-insensitive tags + stripped fallback
+    coord_raw = 'Moving to the overlook now. [mode: follow] [move: -1200.5, 4500, 320.25] [target: passive]'
+    cmd2 = parse_action_response(coord_raw)
+    assert cmd2.chat_text == "Moving to the overlook now."
+    assert cmd2.mode == ThrallMode.FOLLOW
+    assert isinstance(cmd2.move_target, Position)
+    assert cmd2.move_target == Position(x=-1200.5, y=4500.0, z=320.25)
+    assert cmd2.combat_target == "Passive"
+
+    # Pure tag reply should produce empty chat_text
+    pure_tags = "[MODE: GUARD] [EQUIP: Iron Spear] [TARGET: Clear]"
+    cmd3 = parse_action_response(pure_tags)
+    assert cmd3.chat_text == ""
+    assert cmd3.mode == ThrallMode.GUARD
+    assert cmd3.equip_item == "Iron Spear"
+    assert cmd3.combat_target == "Clear"
+
+    logger.info("PASS: Action tag parser verified.")
+
+
+async def test_kindroid_http_client_retries_and_cooldown() -> None:
+    """Verify httpx request format, retry backoff on 500, and per-Kin cooldown."""
+    attempts = 0
+    seen_payloads: list[dict[str, Any]] = []
+    seen_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        seen_auth.append(request.headers.get("Authorization", ""))
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        if attempts == 1:
+            return httpx.Response(503, text="Service temporarily unavailable")
+        return httpx.Response(
+            200,
+            json={"reply": '[CHAT: "Crom watches over us."]'},
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with KindroidClient(
+        api_key="kn_unit_test_secret",
+        api_url="https://api.kindroid.ai/v1/send-message",
+        cooldown_sec=0.25,
+        base_backoff_sec=0.05,
+        max_retries=2,
+        transport=transport,
+    ) as client:
+        t0 = time.monotonic()
+        reply1 = await client.send_message("kin_test_1", "First prompt")
+        assert reply1 == '[CHAT: "Crom watches over us."]'
+        assert attempts == 2
+        assert seen_auth[-1] == "Bearer kn_unit_test_secret"
+        assert seen_payloads[-1] == {"ai_id": "kin_test_1", "message": "First prompt"}
+
+        # Second call to same kin_id must enforce cooldown (~0.25s)
+        t1 = time.monotonic()
+        reply2 = await client.send_message("kin_test_1", "Second prompt")
+        elapsed = time.monotonic() - t1
+        assert reply2 == '[CHAT: "Crom watches over us."]'
+        assert elapsed >= 0.20, f"Expected >=0.20s per-Kin cooldown, got {elapsed:.3f}s"
+        assert (time.monotonic() - t0) >= 0.20
+
+    logger.info("PASS: Kindroid HTTP client payload, retry, and per-Kin cooldown verified.")
+
+
+async def test_full_world_simulation() -> None:
+    """Simulate 2 Kins, player local chat, 5-turn anti-loop cap, virtual travel, and outbox."""
+    project_root = Path(__file__).resolve().parent
+    locations_src = project_root / "locations.json"
+
+    with tempfile.TemporaryDirectory(prefix="conan_bridge_sim_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        ipc_dir = tmp_path / "ipc"
+        registry_path = tmp_path / "kin_registry.json"
+
+        config = BridgeConfig(
+            kindroid_api_key="kn_sim_key",
+            ipc_dir=ipc_dir,
+            registry_path=registry_path,
+            locations_path=locations_src,
+            log_dir=tmp_path / "logs",
+            heartbeat_interval_sec=900.0,
+            travel_tick_sec=5.0,
+            travel_speed_units_per_sec=450.0,
+            kin_chat_radius_units=3000.0,
+            kin_chat_max_turns=5,
+            kin_chat_cooldown_sec=300.0,
+            kin_api_cooldown_sec=0.0,
+        )
+
+        sim_clock = SimulatedClock()
+        locations = LocationDirectory(config.locations_path)
+        registry = KinRegistry(config.registry_path)
+        ipc_bridge = IPCBridge(config.ipc_dir)
+
+        kin_reply_counter = {"kin_aria_001": 0, "kin_kael_002": 0}
+        force_travel_next = {"enabled": False}
+
+        def mock_responder(kin_id: str, prompt: str, _call_num: int) -> str:
+            kin_reply_counter[kin_id] += 1
+            count = kin_reply_counter[kin_id]
+
+            if force_travel_next["enabled"] and kin_id == "kin_aria_001":
+                force_travel_next["enabled"] = False
+                return (
+                    '[CHAT: "Heading out to Sinner\'s Refuge to scout the caves."] '
+                    "[MODE: AUTONOMOUS] [MOVE: Sinner's Refuge] [EQUIP: Hunting Bow]"
+                )
+
+            if "[World Event]: You have arrived at" in prompt:
+                return '[CHAT: "Made it to Sinner\'s Refuge safe and sound."] [MODE: GUARD]'
+
+            if "[24/7 World Awareness Heartbeat]" in prompt:
+                return '[CHAT: "The desert wind is quiet tonight."]'
+
+            if kin_id == "kin_aria_001" and count == 1:
+                return (
+                    '[CHAT: "Stay sharp, Kael—our exile just spoke up!"] '
+                    "[EQUIP: Steel Greatsword] [TARGET: Hostile]"
+                )
+
+            speaker_label = "Aria" if kin_id == "kin_aria_001" else "Kael"
+            return f'[CHAT: "{speaker_label} acknowledging turn {count} in the sands."]'
+
+        kindroid = MockKindroidClient(mock_responder)
+        engine = WorldEngine(
+            config=config,
+            registry=registry,
+            locations=locations,
+            kindroid=kindroid,
+            ipc_bridge=ipc_bridge,
+            clock=sim_clock,
+        )
+
+        # --------------------------------------------------------------
+        # 1. Register two Kins near each other (1200 UE units apart < 3000)
+        # --------------------------------------------------------------
+        aria_start = Position(x=15200.0, y=236500.0, z=-19850.0)
+        kael_start = Position(x=16400.0, y=236500.0, z=-19850.0)
+        assert aria_start.distance_to(kael_start) == 1200.0
+
+        atomic_write_json(
+            ipc_bridge.inbox_path,
+            [
+                {
+                    "event_type": "KIN_REGISTER",
+                    "thrall_id": "thrall_aria",
+                    "payload": {
+                        "thrall_name": "Aria of the West",
+                        "kin_id": "kin_aria_001",
+                        "owner_steam_id": "76561198000000001",
+                        "mode": "GUARD",
+                        "current_pos": aria_start.model_dump(),
+                        "equipped_weapon": "Iron Broadsword",
+                        "nearby_players_count": 1,
+                    },
+                },
+                {
+                    "event_type": "KIN_REGISTER",
+                    "thrall_id": "thrall_kael",
+                    "payload": {
+                        "thrall_name": "Kael the Hyborian",
+                        "kin_id": "kin_kael_002",
+                        "owner_steam_id": "76561198000000001",
+                        "mode": "GUARD",
+                        "current_pos": kael_start.model_dump(),
+                        "equipped_weapon": "Steel Axe",
+                        "nearby_players_count": 1,
+                    },
+                },
+            ],
+        )
+
+        reg_events = ipc_bridge.read_and_clear_inbox()
+        assert len(reg_events) == 2
+        assert json.loads(ipc_bridge.inbox_path.read_text(encoding="utf-8")) == []
+        for ev in reg_events:
+            await engine.handle_event(ev)
+
+        assert len(registry) == 2
+        persisted = json.loads(registry_path.read_text(encoding="utf-8"))
+        assert "thrall_aria" in persisted and "thrall_kael" in persisted
+        logger.info("PASS: Registered 2 nearby Kins via inbox.json and persisted registry.")
+
+        # --------------------------------------------------------------
+        # 2. Player speaks in local chat -> Outbox emission + 5-turn Kin-to-Kin cap
+        # --------------------------------------------------------------
+        atomic_write_json(
+            ipc_bridge.inbox_path,
+            [
+                {
+                    "event_type": "PLAYER_CHAT",
+                    "thrall_id": "thrall_aria",
+                    "payload": {
+                        "player_name": "ConanAdmin",
+                        "message": "Aria, ready your blade and check in with Kael!",
+                    },
+                }
+            ],
+        )
+        for ev in ipc_bridge.read_and_clear_inbox():
+            await engine.handle_event(ev)
+
+        # Drain all queued prompts:
+        #   Job 1: Aria responds to player -> forwards to Kael (turn 1)
+        #   Job 2: Kael responds -> forwards to Aria (turn 2)
+        #   Job 3: Aria responds -> forwards to Kael (turn 3)
+        #   Job 4: Kael responds -> forwards to Aria (turn 4)
+        #   Job 5: Aria responds -> forwards to Kael (turn 5)
+        #   Job 6: Kael responds -> BLOCKED by anti-loop guardrail (turns == 5 >= 5)!
+        processed = await engine.drain_prompts(max_cycles=20)
+        assert processed == 6, f"Expected 6 total prompt jobs (1 player + 5 Kin turns), got {processed}"
+
+        aria = registry.get("thrall_aria")
+        kael = registry.get("thrall_kael")
+        assert aria is not None and kael is not None
+        assert aria.equipped_weapon == "Steel Greatsword"
+        assert aria.combat_target == "Hostile"
+        assert aria.conversation_turns["thrall_kael"] == 5
+        assert kael.conversation_turns["thrall_aria"] == 5
+        assert aria.conversation_cooldown_until["thrall_kael"] == sim_clock.now + 300.0
+
+        # Verify forwarded prompt format included "[Nearby companion <Name> says]:"
+        routed_prompts = [
+            msg
+            for _, msg in kindroid.calls
+            if "[Nearby companion Aria of the West says]: Stay sharp, Kael" in msg
+        ]
+        assert len(routed_prompts) == 1
+
+        # Verify outbox.json received EQUIP_WEAPON, SET_TARGET, and LOCAL_CHAT commands
+        outbox_cmds = ipc_bridge.read_outbox()
+        cmd_types = [c.command_type for c in outbox_cmds]
+        assert "EQUIP_WEAPON" in cmd_types
+        assert "SET_TARGET" in cmd_types
+        assert cmd_types.count("LOCAL_CHAT") == 6
+        logger.info(
+            "PASS: Player chat, outbox.json commands (%d), and 5-turn anti-loop cutoff verified.",
+            len(outbox_cmds),
+        )
+
+        # Verify 5-minute cooldown resets pair turns after 301s
+        sim_clock.advance(301.0)
+        engine.step_virtual_travel(5.0)
+        assert aria.conversation_turns["thrall_kael"] == 0
+        assert "thrall_kael" not in aria.conversation_cooldown_until
+        logger.info("PASS: 5-minute Kin-to-Kin cooldown expiry reset verified.")
+
+        # --------------------------------------------------------------
+        # 3. Unloaded Autonomous Virtual Travel + Zero-Server-Load Outbox Gating
+        # --------------------------------------------------------------
+        # Clear outbox (simulate UE5 server consuming it)
+        atomic_write_json(ipc_bridge.outbox_path, [])
+
+        # Players leave both thralls' sectors
+        atomic_write_json(
+            ipc_bridge.inbox_path,
+            [
+                {
+                    "event_type": "PLAYER_PROXIMITY_UPDATE",
+                    "thrall_id": "thrall_aria",
+                    "payload": {"nearby_players_count": 0},
+                },
+                {
+                    "event_type": "PLAYER_PROXIMITY_UPDATE",
+                    "thrall_id": "thrall_kael",
+                    "payload": {"nearby_players_count": 0},
+                },
+            ],
+        )
+        for ev in ipc_bridge.read_and_clear_inbox():
+            await engine.handle_event(ev)
+
+        assert aria.nearby_players_count == 0
+        assert kael.nearby_players_count == 0
+
+        # Trigger Aria to switch to AUTONOMOUS and travel to Sinner's Refuge while unloaded
+        force_travel_next["enabled"] = True
+        engine.enqueue_prompt("thrall_aria", "Decide where to patrol next.", source="test")
+        await engine.drain_prompts(max_cycles=10)
+
+        assert aria.mode == ThrallMode.AUTONOMOUS
+        assert aria.equipped_weapon == "Hunting Bow"
+        assert aria.target_location_name == "Sinner's Refuge"
+        assert aria.target_pos == locations.resolve("Sinner's Refuge")[1]  # type: ignore[index]
+
+        # Optimization rule check: ZERO commands written to outbox.json while nearby_players_count == 0
+        assert ipc_bridge.read_outbox() == [], (
+            "Expected empty outbox.json while thralls have nearby_players_count == 0"
+        )
+        logger.info("PASS: Zero-server-load outbox suppression verified while unloaded.")
+
+        # Step virtual travel 1 tick (5 seconds * 450 UE units/sec = 2250 UE units)
+        before_pos = aria.current_pos.model_copy()
+        arrived = engine.step_virtual_travel(5.0)
+        assert arrived == []
+        moved_dist = before_pos.distance_to(aria.current_pos)
+        assert abs(moved_dist - 2250.0) < 1.0, f"Expected 2250 UE step, got {moved_dist:.2f}"
+        logger.info(
+            "PASS: Virtual travel stepped %.1f UE units to %s purely in Python.",
+            moved_dist,
+            aria.current_pos.format_short(),
+        )
+
+        # --------------------------------------------------------------
+        # 4. Player enters sector -> Single SPAWN_OR_TELEPORT sync packet
+        # --------------------------------------------------------------
+        mid_journey_pos = aria.current_pos.model_copy()
+        atomic_write_json(
+            ipc_bridge.inbox_path,
+            [
+                {
+                    "event_type": "PLAYER_PROXIMITY_UPDATE",
+                    "thrall_id": "thrall_aria",
+                    "payload": {"nearby_players_count": 1},
+                }
+            ],
+        )
+        for ev in ipc_bridge.read_and_clear_inbox():
+            await engine.handle_event(ev)
+
+        sync_cmds = ipc_bridge.read_outbox()
+        assert len(sync_cmds) == 1
+        assert sync_cmds[0].command_type == "SPAWN_OR_TELEPORT"
+        assert sync_cmds[0].thrall_id == "thrall_aria"
+        assert Position.model_validate(sync_cmds[0].payload["pos"]) == mid_journey_pos
+        assert sync_cmds[0].payload["mode"] == "AUTONOMOUS"
+        assert sync_cmds[0].payload["equipped_weapon"] == "Hunting Bow"
+        logger.info("PASS: SPAWN_OR_TELEPORT emitted with exact virtual coordinates & gear.")
+
+        # --------------------------------------------------------------
+        # 5. Complete virtual travel until arrival -> triggers arrival awareness prompt
+        # --------------------------------------------------------------
+        atomic_write_json(
+            ipc_bridge.inbox_path,
+            [
+                {
+                    "event_type": "PLAYER_PROXIMITY_UPDATE",
+                    "thrall_id": "thrall_aria",
+                    "payload": {"nearby_players_count": 0},
+                }
+            ],
+        )
+        for ev in ipc_bridge.read_and_clear_inbox():
+            await engine.handle_event(ev)
+
+        ticks = 0
+        while aria.target_pos is not None and ticks < 100:
+            arrived = engine.step_virtual_travel(5.0)
+            ticks += 1
+            if "thrall_aria" in arrived:
+                break
+
+        expected_dest = locations.resolve("Sinner's Refuge")[1]  # type: ignore[index]
+        assert aria.target_pos is None
+        assert aria.current_pos == expected_dest
+
+        # Drain the automatically queued arrival prompt
+        arrival_processed = await engine.drain_prompts(max_cycles=5)
+        assert arrival_processed >= 1
+        assert aria.mode == ThrallMode.GUARD  # From mock arrival reply "[MODE: GUARD]"
+        logger.info(
+            "PASS: Virtual arrival at Sinner's Refuge after %d ticks triggered awareness prompt.",
+            ticks,
+        )
+
+        # --------------------------------------------------------------
+        # 6. 24/7 Idle Heartbeat Loop
+        # --------------------------------------------------------------
+        sim_clock.advance(config.heartbeat_interval_sec + 10.0)
+        woken = engine.run_heartbeat_pass()
+        assert set(woken) == {"thrall_aria", "thrall_kael"}
+        hb_processed = await engine.drain_prompts(max_cycles=10)
+        assert hb_processed >= 2
+        logger.info("PASS: 24/7 idle heartbeat woke %d inactive Kins.", len(woken))
+
+        await kindroid.aclose()
+
+
+async def test_localhost_http_bridge() -> None:
+    """Verify UE5 Start Http Request endpoints: /health, POST /inbox, GET /outbox/lines, GET /outbox."""
+    project_root = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory(prefix="conan_bridge_http_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        config = BridgeConfig(
+            kindroid_api_key="kn_http_test",
+            ipc_dir=tmp_path / "ipc",
+            registry_path=tmp_path / "kin_registry.json",
+            locations_path=project_root / "locations.json",
+            log_dir=tmp_path / "logs",
+            kin_api_cooldown_sec=0.0,
+        )
+        locations = LocationDirectory(config.locations_path)
+        registry = KinRegistry(config.registry_path)
+        ipc_bridge = IPCBridge(config.ipc_dir)
+
+        def mock_resp(_kin_id: str, _msg: str, _n: int) -> str:
+            return '[CHAT: "Steel is ready!"] [EQUIP: Steel Sword] [MODE: GUARD]'
+
+        kindroid = MockKindroidClient(mock_resp)
+        engine = WorldEngine(config, registry, locations, kindroid, ipc_bridge)
+        http_bridge = LocalHTTPBridge(engine, ipc_bridge, host="127.0.0.1", port=0)
+        await http_bridge.start()
+        base_url = f"http://127.0.0.1:{http_bridge.bound_port}"
+
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r_health = await client.get(f"{base_url}/health")
+                assert r_health.status_code == 200
+                assert r_health.json()["status"] == "ok"
+
+                # Register a thrall via POST /inbox (exact UE5 Start Http Request payload)
+                r_reg = await client.post(
+                    f"{base_url}/inbox",
+                    json={
+                        "event_type": "KIN_REGISTER",
+                        "thrall_id": "thrall_http_1",
+                        "payload": {
+                            "thrall_name": "Lianeele",
+                            "kin_id": "kin_lianeele_01",
+                            "owner_steam_id": "76561198000000001",
+                            "mode": "GUARD",
+                            "current_pos": {"x": 100.0, "y": 200.0, "z": 300.0},
+                            "equipped_weapon": "Fists",
+                            "nearby_players_count": 1,
+                        },
+                    },
+                )
+                assert r_reg.status_code == 200
+                assert r_reg.json()["accepted"] == 1
+                assert registry.get("thrall_http_1") is not None
+
+                # Send PLAYER_CHAT via POST /inbox
+                r_chat = await client.post(
+                    f"{base_url}/inbox",
+                    json={
+                        "event_type": "PLAYER_CHAT",
+                        "thrall_id": "thrall_http_1",
+                        "payload": {
+                            "player_name": "Conan",
+                            "message": "Draw your blade!",
+                        },
+                    },
+                )
+                assert r_chat.status_code == 200
+                await engine.drain_prompts(max_cycles=5)
+
+                # Drain commands via GET /outbox/lines (zero-JSON ~~ + | format for UE5)
+                r_lines = await client.get(f"{base_url}/outbox/lines")
+                assert r_lines.status_code == 200
+                lines = [ln for ln in r_lines.text.split("~~") if ln.strip()]
+                assert "SET_MODE|thrall_http_1|GUARD" in lines
+                assert "EQUIP_WEAPON|thrall_http_1|Steel Sword" in lines
+                assert "LOCAL_CHAT|thrall_http_1|Lianeele|Steel is ready!" in lines
+
+                # Subsequent GET /outbox must be drained/empty
+                r_empty = await client.get(f"{base_url}/outbox")
+                assert r_empty.status_code == 200
+                assert r_empty.json() == {"commands": []}
+
+            logger.info("PASS: Localhost HTTP bridge (/health, /inbox, /outbox/lines, /outbox) verified.")
+        finally:
+            await http_bridge.stop()
+            await kindroid.aclose()
+
+
+async def run_all_tests() -> None:
+    test_action_tag_parser()
+    await test_kindroid_http_client_retries_and_cooldown()
+    await test_full_world_simulation()
+    await test_localhost_http_bridge()
+    print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
+
+
+if __name__ == "__main__":
+    asyncio.run(run_all_tests())

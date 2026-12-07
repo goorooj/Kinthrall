@@ -1,0 +1,22 @@
+# Environment & secrets
+.env
+player_api_keys.json
+kin_registry.json
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Runtime IPC & logs
+ipc/
+logs/
+*.tmp
+
+# Local packaging & scratch artifacts
+deploy_server/
+Kinthrall_Server_Bundle.zip
+Geminiprompt.txt
+devkit_guide/
