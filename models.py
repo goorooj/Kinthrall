@@ -18,6 +18,13 @@ class ThrallMode(str, Enum):
     AUTONOMOUS = "AUTONOMOUS"
 
 
+class KeyHostingMode(str, Enum):
+    """Where a player's Kindroid API key lives and whether the Kin runs 24/7."""
+
+    SERVER_24_7 = "SERVER_24_7"
+    CLIENT_LOCAL = "CLIENT_LOCAL"
+
+
 class CombatTargetPolicy(str, Enum):
     """Combat targeting policy passed to UE5 Behavior Tree / Blackboard."""
 
@@ -74,6 +81,8 @@ class ThrallRecord(BaseModel):
     thrall_name: str
     kin_id: str
     owner_steam_id: str = ""
+    key_mode: KeyHostingMode = KeyHostingMode.SERVER_24_7
+    owner_online: bool = True
     mode: ThrallMode = ThrallMode.GUARD
     current_pos: Position = Field(
         default_factory=lambda: Position(x=0.0, y=0.0, z=0.0)
@@ -88,6 +97,11 @@ class ThrallRecord(BaseModel):
     conversation_cooldown_until: dict[str, float] = Field(default_factory=dict)
     last_human_chat_ts: float = 0.0
     last_active_ts: float = Field(default_factory=time.time)
+
+    @property
+    def is_online(self) -> bool:
+        """Whether this Kin is currently active (24/7 server-hosted or owner online)."""
+        return self.key_mode == KeyHostingMode.SERVER_24_7 or self.owner_online
 
 
 class ActionCommand(BaseModel):
@@ -108,6 +122,9 @@ InboxEventType = Literal[
     "COMBAT_ALERT",
     "STATE_SYNC",
     "PLAYER_PROXIMITY_UPDATE",
+    "CLIENT_KINDROID_REPLY",
+    "PLAYER_CLIENT_ONLINE",
+    "PLAYER_CLIENT_OFFLINE",
 ]
 
 
@@ -127,6 +144,7 @@ OutboxCommandType = Literal[
     "MOVE_TO",
     "EQUIP_WEAPON",
     "SET_TARGET",
+    "CLIENT_KINDROID_REQUEST",
 ]
 
 

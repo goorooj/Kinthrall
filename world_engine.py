@@ -16,12 +16,13 @@ from kindroid_client import KindroidAPIError, KindroidClient
 from models import (
     ActionCommand,
     InboxEvent,
+    KeyHostingMode,
     OutboxCommand,
     Position,
     ThrallMode,
     ThrallRecord,
 )
-from parser import build_system_prompt, parse_action_response
+from parser import build_system_prompt, parse_action_response, resolve_relative_move
 from registry import KinRegistry, LocationDirectory
 
 logger = logging.getLogger("conan_kindroid_bridge.world_engine")
@@ -102,16 +103,27 @@ class WorldEngine:
         )
 
     async def process_prompt_job(self, job: PromptJob) -> ActionCommand | None:
-        """Build system context, call Kindroid, parse tags, apply state & route output."""
+        """Build system context, call Kindroid (or delegate to client), parse tags & route output."""
         thrall = self.registry.get(job.thrall_id)
         if thrall is None:
             logger.debug("Ignoring prompt for unregistered thrall_id=%s", job.thrall_id)
+            return None
+
+        if not thrall.is_online:
+            logger.debug(
+                "Skipping %s prompt for offline CLIENT_LOCAL Kin %s (%s)",
+                job.source,
+                thrall.thrall_name,
+                thrall.thrall_id,
+            )
             return None
 
         nearby_pairs = self.registry.find_nearby(
             thrall.current_pos,
             self.config.kin_chat_radius_units,
             exclude_thrall_id=thrall.thrall_id,
+            exclude_kin_id=thrall.kin_id,
+            only_online=True,
         )
         nearby_names = [peer.thrall_name for peer, _ in nearby_pairs]
         loc_desc = self.locations.describe_position(thrall.current_pos)
@@ -124,6 +136,30 @@ class WorldEngine:
             known_locations=self.locations.names,
             time_of_day=current_time_of_day(),
         )
+
+        # Client-local privacy mode: API key never leaves the owning player's PC.
+        # Send the built prompt to UE5 so the owner's client calls Kindroid directly
+        # and returns only the AI reply text via CLIENT_KINDROID_REPLY.
+        if thrall.key_mode == KeyHostingMode.CLIENT_LOCAL:
+            req_cmd = OutboxCommand(
+                command_type="CLIENT_KINDROID_REQUEST",
+                thrall_id=thrall.thrall_id,
+                payload={
+                    "owner_steam_id": thrall.owner_steam_id,
+                    "kin_id": thrall.kin_id,
+                    "prompt": full_message,
+                },
+            )
+            await self.ipc_bridge.write_commands([req_cmd])
+            logger.info(
+                "Delegated %s prompt to CLIENT_LOCAL owner=%r for %s (thrall_id=%s, kin_id=%s)",
+                job.source,
+                thrall.owner_steam_id,
+                thrall.thrall_name,
+                thrall.thrall_id,
+                thrall.kin_id,
+            )
+            return None
 
         logger.info(
             "Dispatching %s prompt to %s (thrall_id=%s, kin_id=%s)",
@@ -232,6 +268,12 @@ class WorldEngine:
             self._handle_player_chat(event, now)
         elif etype == "COMBAT_ALERT":
             self._handle_combat_alert(event, now)
+        elif etype == "CLIENT_KINDROID_REPLY":
+            await self._handle_client_kindroid_reply(event)
+        elif etype == "PLAYER_CLIENT_ONLINE":
+            self._handle_player_presence(event, online=True)
+        elif etype == "PLAYER_CLIENT_OFFLINE":
+            self._handle_player_presence(event, online=False)
         else:
             logger.warning("Unhandled inbox event type: %s", etype)
 
@@ -262,81 +304,124 @@ class WorldEngine:
             return
 
         existing = self.registry.get(thrall_id)
-        pos_data = p.get("current_pos") or p.get("pos")
-        current_pos = (
-            Position.model_validate(pos_data)
-            if isinstance(pos_data, dict)
-            else (
-                existing.current_pos
-                if existing is not None
-                else Position(x=0.0, y=0.0, z=0.0)
-            )
-        )
-
-        raw_mode = str(p.get("mode", existing.mode.value if existing else "GUARD")).upper()
-        try:
-            mode = ThrallMode(raw_mode)
-        except ValueError:
-            mode = ThrallMode.GUARD
-
-        raw_api_key = str(p.get("api_key", "")).strip()
         owner_id = str(
             p.get("owner_steam_id")
             or p.get("owner_id")
             or (existing.owner_steam_id if existing else "")
         ).strip()
 
+        # Deduplicate stale/ghost instances sharing the same (owner, kin_id)
+        # (e.g., after rename, server restart, or thrall actor respawn).
+        duplicates = self.registry.find_duplicates_for_kin(
+            kin_id, owner_id, exclude_thrall_id=thrall_id
+        )
+        migrated_from = duplicates[0] if (existing is None and duplicates) else None
+        base_record = existing or migrated_from
+
+        for dup in duplicates:
+            self.registry.remove(dup.thrall_id, persist=False)
+            for peer in self.registry.all():
+                peer.conversation_turns.pop(dup.thrall_id, None)
+                peer.conversation_cooldown_until.pop(dup.thrall_id, None)
+            logger.info(
+                "Removed duplicate/stale Kin instance %s (%r) replaced by %s (kin_id=%s)",
+                dup.thrall_id,
+                dup.thrall_name,
+                thrall_id,
+                kin_id,
+            )
+
+        pos_data = p.get("current_pos") or p.get("pos")
+        current_pos = (
+            Position.model_validate(pos_data)
+            if isinstance(pos_data, dict)
+            else (
+                base_record.current_pos
+                if base_record is not None
+                else Position(x=0.0, y=0.0, z=0.0)
+            )
+        )
+
+        raw_mode = str(p.get("mode", base_record.mode.value if base_record else "GUARD")).upper()
+        try:
+            mode = ThrallMode(raw_mode)
+        except ValueError:
+            mode = ThrallMode.GUARD
+
+        raw_key_mode = str(p.get("key_mode", "")).strip().upper()
+        if raw_key_mode == KeyHostingMode.CLIENT_LOCAL.value or bool(p.get("client_local", False)):
+            key_mode = KeyHostingMode.CLIENT_LOCAL
+        elif raw_key_mode == KeyHostingMode.SERVER_24_7.value or "client_local" in p:
+            key_mode = KeyHostingMode.SERVER_24_7
+        elif base_record is not None:
+            key_mode = base_record.key_mode
+        else:
+            key_mode = KeyHostingMode.SERVER_24_7
+
+        raw_api_key = str(p.get("api_key", "")).strip()
+
         record = ThrallRecord(
             thrall_id=thrall_id,
             thrall_name=str(
                 p.get("thrall_name")
-                or (existing.thrall_name if existing else f"Thrall-{thrall_id}")
+                or (base_record.thrall_name if base_record else f"Thrall-{thrall_id}")
             ),
             kin_id=kin_id,
             owner_steam_id=owner_id,
+            key_mode=key_mode,
+            owner_online=True,
             mode=mode,
             current_pos=current_pos,
-            target_pos=existing.target_pos if existing else None,
-            target_location_name=existing.target_location_name if existing else None,
+            target_pos=base_record.target_pos if base_record else None,
+            target_location_name=base_record.target_location_name if base_record else None,
             equipped_weapon=str(
                 p.get("equipped_weapon")
-                or (existing.equipped_weapon if existing else "Fists")
+                or (base_record.equipped_weapon if base_record else "Fists")
             ),
             inventory=(
                 self._parse_inventory_items(p["inventory"])
                 if "inventory" in p
-                else (list(existing.inventory) if existing else [])
+                else (list(base_record.inventory) if base_record else [])
             ),
             combat_target=str(
                 p.get("combat_target")
-                or (existing.combat_target if existing else "Hostile")
+                or (base_record.combat_target if base_record else "Hostile")
             ),
             nearby_players_count=int(
                 p.get(
                     "nearby_players_count",
-                    existing.nearby_players_count if existing else 0,
+                    base_record.nearby_players_count if base_record else 0,
                 )
             ),
-            conversation_turns=dict(existing.conversation_turns) if existing else {},
+            conversation_turns=dict(base_record.conversation_turns) if base_record else {},
             conversation_cooldown_until=(
-                dict(existing.conversation_cooldown_until) if existing else {}
+                dict(base_record.conversation_cooldown_until) if base_record else {}
             ),
-            last_human_chat_ts=existing.last_human_chat_ts if existing else 0.0,
+            last_human_chat_ts=base_record.last_human_chat_ts if base_record else 0.0,
             last_active_ts=now,
         )
         self.registry.upsert(record, persist=True)
-        if raw_api_key and self.key_vault is not None:
-            self.key_vault.set_key(
-                api_key=raw_api_key,
-                owner_id=record.owner_steam_id,
-                thrall_id=record.thrall_id,
-                persist=True,
-            )
+        if self.key_vault is not None:
+            if key_mode == KeyHostingMode.CLIENT_LOCAL:
+                if bool(p.get("revoke_server_key", True)):
+                    self.key_vault.remove_key(
+                        owner_id=record.owner_steam_id,
+                        thrall_id=record.thrall_id,
+                        persist=True,
+                    )
+            elif raw_api_key:
+                self.key_vault.set_key(
+                    api_key=raw_api_key,
+                    owner_id=record.owner_steam_id,
+                    thrall_id=record.thrall_id,
+                    persist=True,
+                )
         logger.info(
-            "Registered Kin thrall_id=%s name=%r kin_id=%s at %s",
+            "Registered Kin thrall_id=%s name=%r kin_id=%s key_mode=%s at %s",
             record.thrall_id,
             record.thrall_name,
             record.kin_id,
+            record.key_mode.value,
             record.current_pos.format_short(),
         )
 
@@ -381,6 +466,16 @@ class WorldEngine:
         ):
             thrall.current_pos = Position.model_validate(pos_data)
 
+        if "thrall_name" in p and str(p["thrall_name"]).strip():
+            new_name = str(p["thrall_name"]).strip()
+            if new_name != thrall.thrall_name:
+                logger.info(
+                    "Renamed Kin %s: %r -> %r",
+                    thrall.thrall_id,
+                    thrall.thrall_name,
+                    new_name,
+                )
+                thrall.thrall_name = new_name
         if "equipped_weapon" in p and p["equipped_weapon"]:
             thrall.equipped_weapon = str(p["equipped_weapon"])
         if "inventory" in p:
@@ -477,6 +572,13 @@ class WorldEngine:
             return
 
         for thrall in recipients:
+            if not thrall.is_online:
+                logger.debug(
+                    "Ignoring PLAYER_CHAT for offline CLIENT_LOCAL Kin %s (%s)",
+                    thrall.thrall_name,
+                    thrall.thrall_id,
+                )
+                continue
             if "inventory" in p:
                 thrall.inventory = self._parse_inventory_items(p["inventory"])
             if "equipped_weapon" in p and p["equipped_weapon"]:
@@ -518,7 +620,54 @@ class WorldEngine:
 
         thrall.last_active_ts = now
         self.registry.save()
-        self.enqueue_prompt(thrall.thrall_id, " ".join(parts), source="combat_alert")
+        if thrall.is_online:
+            self.enqueue_prompt(thrall.thrall_id, " ".join(parts), source="combat_alert")
+
+    async def _handle_client_kindroid_reply(self, event: InboxEvent) -> None:
+        """Process a raw Kindroid reply returned by a CLIENT_LOCAL player's UE5 client."""
+        thrall_id = self._resolve_event_thrall_id(event)
+        if not thrall_id:
+            return
+        thrall = self.registry.get(thrall_id)
+        if thrall is None:
+            logger.warning("CLIENT_KINDROID_REPLY for unknown thrall_id=%s ignored.", thrall_id)
+            return
+
+        raw_reply = str(event.payload.get("reply", event.payload.get("message", ""))).strip()
+        if not raw_reply:
+            logger.debug("Empty CLIENT_KINDROID_REPLY for %s ignored.", thrall.thrall_name)
+            return
+
+        action = parse_action_response(raw_reply)
+        await self.apply_action_command(thrall, action)
+
+    def _handle_player_presence(self, event: InboxEvent, *, online: bool) -> None:
+        """Toggle owner_online on all CLIENT_LOCAL Kins when a player joins or closes the game."""
+        owner_id = str(
+            event.payload.get("owner_steam_id")
+            or event.payload.get("owner_id")
+            or event.payload.get("player_name")
+            or ""
+        ).strip()
+        if not owner_id:
+            logger.warning("PLAYER_CLIENT_%s missing owner_steam_id", "ONLINE" if online else "OFFLINE")
+            return
+
+        changed = 0
+        for thrall in self.registry.find_by_owner(owner_id):
+            if thrall.key_mode != KeyHostingMode.CLIENT_LOCAL:
+                continue
+            if thrall.owner_online != online:
+                thrall.owner_online = online
+                changed += 1
+        if changed:
+            self.registry.save()
+            logger.info(
+                "Player %r is now %s -> updated %d CLIENT_LOCAL Kin(s)",
+                owner_id,
+                "ONLINE" if online else "OFFLINE",
+                changed,
+            )
 
     # ------------------------------------------------------------------
     # Action Application & Outbox Emission
@@ -534,6 +683,18 @@ class WorldEngine:
         thrall.last_active_ts = now
         outbox_cmds: list[OutboxCommand] = []
 
+        if any((action.mode, action.move_target, action.equip_item, action.combat_target)):
+            logger.info(
+                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r",
+                thrall.thrall_name,
+                thrall.thrall_id,
+                action.mode.value if action.mode else None,
+                action.move_target,
+                action.equip_item,
+                action.combat_target,
+            )
+
+        mode_emitted = False
         if action.mode is not None:
             thrall.mode = action.mode
             if action.mode != ThrallMode.AUTONOMOUS and action.move_target is None:
@@ -546,6 +707,7 @@ class WorldEngine:
                     payload={"mode": action.mode.value},
                 )
             )
+            mode_emitted = True
 
         if action.move_target is not None:
             dest_pos: Position | None = None
@@ -553,17 +715,33 @@ class WorldEngine:
             if isinstance(action.move_target, Position):
                 dest_pos = action.move_target
             else:
-                resolved = self.locations.resolve(action.move_target)
-                if resolved is not None:
-                    dest_name, dest_pos = resolved
+                rel = resolve_relative_move(action.move_target, thrall.current_pos)
+                if rel is not None:
+                    dest_name, dest_pos = rel
                 else:
-                    logger.warning(
-                        "Unknown MOVE location %r requested by %s; ignoring move tag.",
-                        action.move_target,
-                        thrall.thrall_name,
-                    )
+                    resolved = self.locations.resolve(action.move_target)
+                    if resolved is not None:
+                        dest_name, dest_pos = resolved
+                    else:
+                        logger.warning(
+                            "Unknown MOVE location %r requested by %s; ignoring move tag.",
+                            action.move_target,
+                            thrall.thrall_name,
+                        )
 
             if dest_pos is not None:
+                # Auto-switch out of FOLLOW/GUARD into AUTONOMOUS so UE5 unfollows
+                # and Python virtual travel can carry the Kin if players leave the sector.
+                if action.mode != ThrallMode.FOLLOW and thrall.mode != ThrallMode.AUTONOMOUS:
+                    thrall.mode = ThrallMode.AUTONOMOUS
+                    if not mode_emitted:
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="SET_MODE",
+                                thrall_id=thrall.thrall_id,
+                                payload={"mode": ThrallMode.AUTONOMOUS.value},
+                            )
+                        )
                 thrall.target_pos = dest_pos
                 thrall.target_location_name = dest_name
                 outbox_cmds.append(
@@ -672,6 +850,8 @@ class WorldEngine:
             speaker.current_pos,
             self.config.kin_chat_radius_units,
             exclude_thrall_id=speaker.thrall_id,
+            exclude_kin_id=speaker.kin_id,
+            only_online=True,
         )
         if not nearby:
             return []
@@ -759,7 +939,8 @@ class WorldEngine:
 
         for thrall in self.registry.all():
             if (
-                thrall.mode != ThrallMode.AUTONOMOUS
+                not thrall.is_online
+                or thrall.mode != ThrallMode.AUTONOMOUS
                 or thrall.target_pos is None
                 or thrall.nearby_players_count > 0
             ):
@@ -841,6 +1022,8 @@ class WorldEngine:
         tod = current_time_of_day()
 
         for thrall in self.registry.all():
+            if not thrall.is_online:
+                continue
             idle_sec = ts - thrall.last_active_ts
             if idle_sec < self.config.heartbeat_interval_sec:
                 continue
@@ -850,6 +1033,8 @@ class WorldEngine:
                 thrall.current_pos,
                 self.config.kin_chat_radius_units,
                 exclude_thrall_id=thrall.thrall_id,
+                exclude_kin_id=thrall.kin_id,
+                only_online=True,
             )
             nearby_str = (
                 ", ".join(peer.thrall_name for peer, _ in nearby_pairs)

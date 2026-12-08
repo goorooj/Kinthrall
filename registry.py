@@ -202,17 +202,56 @@ class KinRegistry:
             self.save()
         return removed
 
+    def find_by_owner(self, owner_steam_id: str) -> list[ThrallRecord]:
+        """Return all registered Kins belonging to *owner_steam_id*."""
+        target = owner_steam_id.strip()
+        if not target:
+            return []
+        return [
+            rec for rec in self._records.values() if rec.owner_steam_id.strip() == target
+        ]
+
+    def find_duplicates_for_kin(
+        self,
+        kin_id: str,
+        owner_steam_id: str = "",
+        *,
+        exclude_thrall_id: str | None = None,
+    ) -> list[ThrallRecord]:
+        """Return any existing records sharing *kin_id* for the same owner (or unowned)."""
+        target_kin = kin_id.strip()
+        target_owner = owner_steam_id.strip()
+        if not target_kin:
+            return []
+        matches: list[ThrallRecord] = []
+        for rec in self._records.values():
+            if exclude_thrall_id and rec.thrall_id == exclude_thrall_id:
+                continue
+            if rec.kin_id.strip() != target_kin:
+                continue
+            rec_owner = rec.owner_steam_id.strip()
+            if not target_owner or not rec_owner or rec_owner == target_owner:
+                matches.append(rec)
+        matches.sort(key=lambda r: r.last_active_ts, reverse=True)
+        return matches
+
     def find_nearby(
         self,
         origin: Position,
         radius_units: float,
         *,
         exclude_thrall_id: str | None = None,
+        exclude_kin_id: str | None = None,
+        only_online: bool = True,
     ) -> list[tuple[ThrallRecord, float]]:
         """Return ``(thrall, distance)`` for all registered Kins within *radius_units*."""
         matches: list[tuple[ThrallRecord, float]] = []
         for record in self._records.values():
             if exclude_thrall_id and record.thrall_id == exclude_thrall_id:
+                continue
+            if exclude_kin_id and record.kin_id == exclude_kin_id:
+                continue
+            if only_online and not record.is_online:
                 continue
             dist = origin.distance_to(record.current_pos)
             if dist <= radius_units:

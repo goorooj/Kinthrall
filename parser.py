@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import random
 import re
 from typing import Iterable
 
@@ -57,6 +59,105 @@ _TARGET_MAP: dict[str, str] = {
     "CLEAR": CombatTargetPolicy.CLEAR.value,
 }
 
+# Conan Exiles Exiled Lands world compass vectors (verified from locations.json):
+# North = -Y (Volcano), South = +Y (Noob River), East = +X (Buccaneer Bay), West = -X (Sepermeru)
+_CARDINAL_VECTORS: dict[str, tuple[float, float]] = {
+    "NORTH": (0.0, -1.0),
+    "N": (0.0, -1.0),
+    "SOUTH": (0.0, 1.0),
+    "S": (0.0, 1.0),
+    "EAST": (1.0, 0.0),
+    "E": (1.0, 0.0),
+    "WEST": (-1.0, 0.0),
+    "W": (-1.0, 0.0),
+    "NORTHEAST": (0.7071, -0.7071),
+    "NE": (0.7071, -0.7071),
+    "NORTHWEST": (-0.7071, -0.7071),
+    "NW": (-0.7071, -0.7071),
+    "SOUTHEAST": (0.7071, 0.7071),
+    "SE": (0.7071, 0.7071),
+    "SOUTHWEST": (-0.7071, 0.7071),
+    "SW": (-0.7071, 0.7071),
+}
+
+_WANDER_KEYWORDS = {
+    "WANDER",
+    "NEARBY",
+    "AROUND",
+    "PATROL",
+    "ROAM",
+    "EXPLORE",
+    "STROLL",
+    "WALK",
+    "STEP",
+    "AHEAD",
+    "AWAY",
+}
+
+_RELATIVE_DIR_RE = re.compile(
+    r"^\s*(?P<dir>NORTH\s*EAST|NORTH\s*WEST|SOUTH\s*EAST|SOUTH\s*WEST|NORTH|SOUTH|EAST|WEST|NE|NW|SE|SW|N|S|E|W)"
+    r"(?:\s+(?P<dist>\d+(?:\.\d+)?)\s*(?P<unit>m|meters?|u|units?|cm)?)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def resolve_relative_move(
+    move_query: str,
+    current_pos: Position,
+    *,
+    rng: random.Random | None = None,
+) -> tuple[str, Position] | None:
+    """Resolve short-range local move commands like ``WANDER`` or ``NORTH 15m``.
+
+    Distances below 100 without a unit are interpreted in meters (1m = 100 UE units);
+    distances >= 100 without ``m`` are interpreted as raw UE units.
+    """
+    cleaned = move_query.strip()
+    if not cleaned:
+        return None
+
+    upper = re.sub(r"\s+", " ", cleaned.upper())
+    first_word = upper.split(" ", 1)[0]
+
+    # 1. Wander / patrol / roam nearby (8m - 18m in a random horizontal direction)
+    if upper in _WANDER_KEYWORDS or first_word in {"WANDER", "PATROL", "ROAM", "NEARBY"}:
+        r = rng or random
+        angle = r.uniform(0.0, 2.0 * math.pi)
+        dist_units = r.uniform(800.0, 1800.0)
+        dest = Position(
+            x=round(current_pos.x + math.cos(angle) * dist_units, 2),
+            y=round(current_pos.y + math.sin(angle) * dist_units, 2),
+            z=round(current_pos.z, 2),
+        )
+        return (f"Nearby ({dist_units / 100.0:.0f}m)", dest)
+
+    # 2. Cardinal / intercardinal move: e.g. "NORTH 15", "EAST 20m", "SW 1200"
+    m = _RELATIVE_DIR_RE.match(cleaned)
+    if m:
+        dir_key = re.sub(r"\s+", "", m.group("dir").upper())
+        vec = _CARDINAL_VECTORS.get(dir_key)
+        if vec is not None:
+            raw_dist = m.group("dist")
+            unit = (m.group("unit") or "").lower()
+            if raw_dist is None:
+                dist_units = 1200.0  # Default 12 meters
+            else:
+                val = float(raw_dist)
+                if unit.startswith("m") or (not unit and val < 100.0):
+                    dist_units = val * 100.0
+                else:
+                    dist_units = val
+            # Clamp single local step to safe NavMesh range (3m..40m)
+            dist_units = max(300.0, min(4000.0, dist_units))
+            dest = Position(
+                x=round(current_pos.x + vec[0] * dist_units, 2),
+                y=round(current_pos.y + vec[1] * dist_units, 2),
+                z=round(current_pos.z, 2),
+            )
+            return (f"{dir_key.title()} ({dist_units / 100.0:.0f}m)", dest)
+
+    return None
+
 
 def build_system_prompt(
     thrall: ThrallRecord,
@@ -97,7 +198,7 @@ def build_system_prompt(
         "Append any applicable machine-readable action tags at the END of your reply:\n"
         '  [CHAT: "Spoken text to broadcast in local chat"]\n'
         "  [MODE: AUTONOMOUS] or [MODE: FOLLOW] or [MODE: GUARD]\n"
-        "  [MOVE: LocationName] or [MOVE: X, Y, Z]\n"
+        "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST 15m] or [MOVE: LocationName] or [MOVE: X, Y, Z]\n"
         "  [EQUIP: WeaponTypeOrName]\n"
         "  [TARGET: Hostile | Passive | Clear]\n"
         "Only include tags when you want to speak or take that action.\n"

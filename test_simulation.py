@@ -15,9 +15,10 @@ import httpx
 from config import BridgeConfig
 from http_bridge import LocalHTTPBridge
 from ipc_bridge import IPCBridge
+from key_vault import KeyVault
 from kindroid_client import KindroidClient
-from models import Position, ThrallMode
-from parser import parse_action_response
+from models import InboxEvent, KeyHostingMode, Position, ThrallMode
+from parser import parse_action_response, resolve_relative_move
 from registry import KinRegistry, LocationDirectory, atomic_write_json
 from world_engine import WorldEngine
 
@@ -537,11 +538,196 @@ async def test_localhost_http_bridge() -> None:
             await kindroid.aclose()
 
 
+async def test_dedup_relative_move_and_client_local_mode() -> None:
+    """Verify ghost deduplication on rename/reconnect, local relative moves, and CLIENT_LOCAL privacy mode."""
+    origin = Position(x=1000.0, y=2000.0, z=50.0)
+    north_res = resolve_relative_move("NORTH 15m", origin)
+    assert north_res is not None
+    assert north_res[1].x == 1000.0 and north_res[1].y == 500.0 and north_res[1].z == 50.0
+    wander_res = resolve_relative_move("WANDER", origin)
+    assert wander_res is not None
+    dist = origin.distance_2d(wander_res[1])
+    assert 790.0 <= dist <= 1810.0
+
+    with tempfile.TemporaryDirectory(prefix="conan_kin_v2_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        config = BridgeConfig(
+            kindroid_api_key="kn_server_default",
+            ipc_dir=tmp / "ipc",
+            registry_path=tmp / "kin_registry.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            heartbeat_interval_sec=900.0,
+            kin_chat_radius_units=3000.0,
+        )
+        registry = KinRegistry(config.registry_path)
+        locations = LocationDirectory(config.locations_path)
+        ipc_bridge = IPCBridge(config.ipc_dir)
+        key_vault = KeyVault(tmp / "player_api_keys.json")
+        fake_now = [10_000.0]
+
+        def mock_resp(_kin_id: str, _msg: str, _n: int) -> str:
+            return '[CHAT: "Scouting north!"] [MOVE: NORTH 15m]'
+
+        kindroid = MockKindroidClient(mock_resp)
+        engine = WorldEngine(
+            config,
+            registry,
+            locations,
+            kindroid,
+            ipc_bridge,
+            key_vault=key_vault,
+            clock=lambda: fake_now[0],
+        )
+
+        try:
+            # A. Register thrall under old runtime ID, then re-register same kin_id under new ID + new name
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="Thrall_Old_0",
+                    payload={
+                        "thrall_name": "Sonja the Strider",
+                        "kin_id": "kin_ashley_01",
+                        "owner_steam_id": "player_A",
+                        "api_key": "kn_player_a_secret_key",
+                        "mode": "FOLLOW",
+                        "current_pos": {"x": 1000.0, "y": 2000.0, "z": 50.0},
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            assert len(registry) == 1
+            assert key_vault.resolve_key(owner_id="player_A") == "kn_player_a_secret_key"
+
+            # Re-register same kin_id with new actor ID + renamed name -> old ghost MUST disappear
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="Thrall_New_99",
+                    payload={
+                        "thrall_name": "Ashley",
+                        "kin_id": "kin_ashley_01",
+                        "owner_steam_id": "player_A",
+                        "mode": "FOLLOW",
+                        "current_pos": {"x": 1000.0, "y": 2000.0, "z": 50.0},
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            assert len(registry) == 1, f"Expected deduplicated registry size 1, got {len(registry)}"
+            assert registry.get("Thrall_Old_0") is None
+            assert registry.get("Thrall_New_99") is not None
+            assert registry.get("Thrall_New_99").thrall_name == "Ashley"
+
+            # Live rename via STATE_SYNC
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="STATE_SYNC",
+                    thrall_id="Thrall_New_99",
+                    payload={"thrall_name": "Ashley the Bold"},
+                )
+            )
+            assert registry.get("Thrall_New_99").thrall_name == "Ashley the Bold"
+
+            # B. Thrall in FOLLOW mode emits [MOVE: NORTH 15m] -> auto-switches to AUTONOMOUS + emits SET_MODE + MOVE_TO
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_New_99",
+                    payload={"player_name": "Exile", "message": "Scout north for me!"},
+                )
+            )
+            await engine.drain_prompts(max_cycles=5)
+            cmds = await ipc_bridge.drain_outbox()
+            cmd_types = [c.command_type for c in cmds]
+            assert "SET_MODE" in cmd_types and "MOVE_TO" in cmd_types
+            set_mode_cmd = next(c for c in cmds if c.command_type == "SET_MODE")
+            move_cmd = next(c for c in cmds if c.command_type == "MOVE_TO")
+            assert set_mode_cmd.payload["mode"] == "AUTONOMOUS"
+            assert move_cmd.payload["pos"]["y"] == 500.0
+            assert registry.get("Thrall_New_99").mode == ThrallMode.AUTONOMOUS
+
+            # C. Switch to CLIENT_LOCAL privacy mode -> revokes server key, delegates prompt to client, goes offline on quit
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="Thrall_New_99",
+                    payload={
+                        "thrall_name": "Ashley the Bold",
+                        "kin_id": "kin_ashley_01",
+                        "owner_steam_id": "player_A",
+                        "client_local": True,
+                        "mode": "GUARD",
+                        "current_pos": {"x": 1000.0, "y": 2000.0, "z": 50.0},
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            assert registry.get("Thrall_New_99").key_mode == KeyHostingMode.CLIENT_LOCAL
+            assert key_vault.resolve_key(owner_id="player_A", default="") == ""
+
+            calls_before = len(kindroid.calls)
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_New_99",
+                    payload={"player_name": "Exile", "message": "Can you hear me privately?"},
+                )
+            )
+            await engine.drain_prompts(max_cycles=5)
+            assert len(kindroid.calls) == calls_before
+            req_cmds = await ipc_bridge.drain_outbox()
+            assert len(req_cmds) == 1
+            assert req_cmds[0].command_type == "CLIENT_KINDROID_REQUEST"
+            assert req_cmds[0].payload["owner_steam_id"] == "player_A"
+            assert req_cmds[0].payload["kin_id"] == "kin_ashley_01"
+
+            # Client submits reply back to server -> server broadcasts LOCAL_CHAT
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="CLIENT_KINDROID_REPLY",
+                    thrall_id="Thrall_New_99",
+                    payload={"reply": '[CHAT: "Loud and clear, my key stays on your PC!"]'},
+                )
+            )
+            reply_cmds = await ipc_bridge.drain_outbox()
+            assert any(
+                c.command_type == "LOCAL_CHAT"
+                and "Loud and clear" in c.payload["message"]
+                for c in reply_cmds
+            )
+
+            # Player closes game -> CLIENT_LOCAL Kin goes offline (zero heartbeats / prompts)
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CLIENT_OFFLINE",
+                    payload={"owner_steam_id": "player_A"},
+                )
+            )
+            assert not registry.get("Thrall_New_99").is_online
+            fake_now[0] += 1200.0
+            woken = engine.run_heartbeat_pass(now=fake_now[0])
+            assert woken == [], f"Offline CLIENT_LOCAL Kin must not receive heartbeats, got {woken}"
+
+            # Player logs back in -> Kin comes back online
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CLIENT_ONLINE",
+                    payload={"owner_steam_id": "player_A"},
+                )
+            )
+            assert registry.get("Thrall_New_99").is_online
+            logger.info("PASS: Deduplication, live rename, local relative moves, and CLIENT_LOCAL privacy mode verified.")
+        finally:
+            await kindroid.aclose()
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     await test_kindroid_http_client_retries_and_cooldown()
     await test_full_world_simulation()
     await test_localhost_http_bridge()
+    await test_dedup_relative_move_and_client_local_mode()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 

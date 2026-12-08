@@ -102,6 +102,17 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
             ]
         )
 
+    if ctype == "CLIENT_KINDROID_REQUEST":
+        return "|".join(
+            [
+                "CLIENT_KINDROID_REQUEST",
+                tid,
+                _clean_field(p.get("owner_steam_id", "")),
+                _clean_field(p.get("kin_id", "")),
+                _clean_field(p.get("prompt", "")),
+            ]
+        )
+
     return f"{ctype}|{tid}"
 
 

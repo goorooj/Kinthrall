@@ -124,6 +124,29 @@ class KeyVault:
             self.save()
         return True
 
+    def remove_key(
+        self,
+        *,
+        owner_id: str = "",
+        thrall_id: str = "",
+        persist: bool = True,
+    ) -> bool:
+        """Delete a stored API key when a player opts back into client-local mode."""
+        removed = False
+        owner = owner_id.strip()
+        thrall = thrall_id.strip()
+        if owner and owner in self._by_owner:
+            self._by_owner.pop(owner, None)
+            removed = True
+            logger.info("Removed server-stored Kindroid API key for owner=%r", owner)
+        if thrall and thrall in self._by_thrall:
+            self._by_thrall.pop(thrall, None)
+            removed = True
+            logger.info("Removed server-stored Kindroid API key for thrall_id=%r", thrall)
+        if removed and persist:
+            self.save()
+        return removed
+
     def resolve_key(
         self,
         *,

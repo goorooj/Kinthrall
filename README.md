@@ -11,9 +11,11 @@
 ## Features
 
 - **In-Game Thrall Linking:** Hold interact on any owned thrall and choose **Connect Kindroid** from the radial menu to enter a Kindroid ID and (optionally) your own Kindroid API key.
-- **Per-Player API Key Vault:** Players can supply their own Kindroid API keys in-game via a masked input field. Keys travel directly Client → Server over a Reliable Server RPC, are stored strictly server-side in `player_api_keys.json` (gitignored, redacted in logs), and fall back to the host's `.env` key when left blank.
-- **Live 2-Way Local Chat:** Nearby linked thralls hear Local Chat, respond in character under their real in-game names (including renamed thralls), and can converse with each other autonomously.
-- **Autonomous Thrall Control:** Thralls read their live inventory, equip weapons from their backpack, follow/guard/scout, and switch combat engagement stances based on conversation and nearby threats.
+- **Per-Player API Key Privacy Choice (Local-Only vs 24/7 Server):** Players choose via an in-game checkbox whether to:
+  - **Keep their API key strictly on their own PC** (*unchecked*): key is never sent to the server, prompts are sent directly from the player's client to `https://api.kindroid.ai` via UE5 `ModHttp` (no Python needed on players' PCs), and their Kin automatically goes offline when they close the game.
+  - **Keep their Kin online 24/7** (*checked*): key travels over a Reliable Server RPC to `player_api_keys.json` (gitignored, redacted in logs) so the Kin stays alive even when the player logs off.
+- **Live 2-Way Local Chat (Vanilla & Tot! Chat 2 Enhanced):** Nearby linked thralls hear Local Chat, respond in character under their real in-game names (updating live on rename), and can converse with each other autonomously. Automatically detects and integrates with **Tot! Chat 2 (Enhanced)** via its official `Tot_I_ChatChannelObserver` / `MainLocal` API when installed, with zero hard dependency for vanilla servers.
+- **Autonomous Thrall Movement & Actions:** Thralls read their live inventory, equip weapons from their backpack, follow/guard/scout, switch combat engagement stances, and walk autonomously using Conan's native NavMesh/AI movement (supporting local moves like `[MOVE: WANDER]`, `[MOVE: NORTH 15m]`, Exiled Lands landmarks, and `X, Y, Z` coordinates).
 - **24/7 World Awareness:** Supports idle heartbeats and off-grid travel simulation across named Exiled Lands locations (`locations.json`).
 - **Localhost-Only Security:** Listens strictly on `http://127.0.0.1:8765`—no external firewall ports required.
 
@@ -81,7 +83,9 @@ Then start your Conan Exiles Enhanced Dedicated Server (or Single-Player session
 1. Hold interact on any thrall you own and open the radial menu.
 2. Select **Connect Kindroid** (mind/speaking-head icon).
 3. Enter your **Kindroid AI ID** (`ai_id` from Kindroid's API settings).
-4. *(Optional)* Enter your personal **Kindroid API Key** (`kn_...`). Leave blank to use the server's default key in `.env`.
+4. *(Optional)* Enter your personal **Kindroid API Key** (`kn_...`), and choose whether to check **Keep Kin online 24/7**:
+   - **Unchecked (Local Only):** Your API key stays strictly on your own PC (approve `https://api.kindroid.ai` when Conan prompts you once) and your Kin goes offline when you close the game.
+   - **Checked (Online 24/7):** Sends your key to the server's secure key vault so your Kin stays active 24/7 even while you are offline. Leave the key blank to use the server's default `.env` key.
 5. Talk in **Local Chat**—nearby linked thralls will hear you, respond, and act on commands.
 
 ---
