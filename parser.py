@@ -100,6 +100,11 @@ _RELATIVE_DIR_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BARE_DIST_RE = re.compile(
+    r"^\s*(?P<dist>\d+(?:\.\d+)?)\s*(?P<unit>m|meters?)\s*$",
+    re.IGNORECASE,
+)
+
 
 def resolve_relative_move(
     move_query: str,
@@ -156,6 +161,19 @@ def resolve_relative_move(
             )
             return (f"{dir_key.title()} ({dist_units / 100.0:.0f}m)", dest)
 
+    # 3. Bare meter distance (e.g. "15m"): walk that distance in a random horizontal direction
+    bm = _BARE_DIST_RE.match(cleaned)
+    if bm:
+        r = rng or random
+        angle = r.uniform(0.0, 2.0 * math.pi)
+        dist_units = max(300.0, min(4000.0, float(bm.group("dist")) * 100.0))
+        dest = Position(
+            x=round(current_pos.x + math.cos(angle) * dist_units, 2),
+            y=round(current_pos.y + math.sin(angle) * dist_units, 2),
+            z=round(current_pos.z, 2),
+        )
+        return (f"Nearby ({dist_units / 100.0:.0f}m)", dest)
+
     return None
 
 
@@ -198,7 +216,7 @@ def build_system_prompt(
         "Append any applicable machine-readable action tags at the END of your reply:\n"
         '  [CHAT: "Spoken text to broadcast in local chat"]\n'
         "  [MODE: AUTONOMOUS] or [MODE: FOLLOW] or [MODE: GUARD]\n"
-        "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST 15m] or [MOVE: LocationName] or [MOVE: X, Y, Z]\n"
+        "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST/NE/NW/SE/SW 15m] or [MOVE: LocationName] (1m = 100 UE units; prefer direction+meters; never combine [MOVE] with [MODE: FOLLOW])\n"
         "  [EQUIP: WeaponTypeOrName]\n"
         "  [TARGET: Hostile | Passive | Clear]\n"
         "Only include tags when you want to speak or take that action.\n"

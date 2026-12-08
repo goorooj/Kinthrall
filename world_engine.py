@@ -738,6 +738,24 @@ class WorldEngine:
             dest_name: str | None = None
             if isinstance(action.move_target, Position):
                 dest_pos = action.move_target
+                # Guard against LLMs subtracting meters instead of UE units (1m = 100 UE units)
+                dx = dest_pos.x - thrall.current_pos.x
+                dy = dest_pos.y - thrall.current_pos.y
+                horiz = (dx * dx + dy * dy) ** 0.5
+                if 0.5 <= horiz < 100.0:
+                    scale = min(100.0, 4000.0 / horiz)
+                    dest_pos = Position(
+                        x=round(thrall.current_pos.x + dx * scale, 2),
+                        y=round(thrall.current_pos.y + dy * scale, 2),
+                        z=dest_pos.z,
+                    )
+                    dest_name = f"Nearby ({(horiz * scale) / 100.0:.0f}m)"
+                    logger.info(
+                        "Scaled meter-like coordinate delta (%.1f -> %.0f UE units) for %s",
+                        horiz,
+                        horiz * scale,
+                        thrall.thrall_name,
+                    )
             else:
                 rel = resolve_relative_move(action.move_target, thrall.current_pos)
                 if rel is not None:
@@ -754,11 +772,17 @@ class WorldEngine:
                         )
 
             if dest_pos is not None:
-                # Auto-switch out of FOLLOW/GUARD into AUTONOMOUS so UE5 unfollows
-                # and Python virtual travel can carry the Kin if players leave the sector.
-                if action.mode != ThrallMode.FOLLOW and thrall.mode != ThrallMode.AUTONOMOUS:
+                # Always ensure AUTONOMOUS mode when a valid MOVE_TO is issued
+                # (prevents conflicting [MODE: FOLLOW] + [MOVE: ...] in the same reply).
+                if thrall.mode != ThrallMode.AUTONOMOUS:
                     thrall.mode = ThrallMode.AUTONOMOUS
-                    if not mode_emitted:
+                    replaced = False
+                    for cmd in outbox_cmds:
+                        if cmd.command_type == "SET_MODE":
+                            cmd.payload["mode"] = ThrallMode.AUTONOMOUS.value
+                            replaced = True
+                            break
+                    if not replaced:
                         outbox_cmds.append(
                             OutboxCommand(
                                 command_type="SET_MODE",
