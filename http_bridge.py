@@ -309,8 +309,9 @@ class LocalHTTPBridge:
         if not body_text:
             return [], None
         try:
-            parsed: Any = json.loads(body_text)
+            parsed: Any = json.loads(body_text, strict=False)
         except json.JSONDecodeError as exc:
+            logger.warning("HTTP /inbox invalid JSON (%s): %.200r", exc, body_text)
             return [], f"Invalid JSON: {exc}"
 
         if isinstance(parsed, dict) and isinstance(parsed.get("events"), list):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -635,9 +636,32 @@ class WorldEngine:
 
         raw_reply = str(event.payload.get("reply", event.payload.get("message", ""))).strip()
         if not raw_reply:
-            logger.debug("Empty CLIENT_KINDROID_REPLY for %s ignored.", thrall.thrall_name)
+            logger.warning("Empty CLIENT_KINDROID_REPLY for %s (%s) ignored.", thrall.thrall_name, thrall_id)
             return
 
+        # Unwrap JSON-encoded Kindroid responses (matching KindroidClient._extract_reply_text)
+        if (raw_reply.startswith("{") and raw_reply.endswith("}")) or (
+            raw_reply.startswith('"') and raw_reply.endswith('"')
+        ):
+            try:
+                parsed = json.loads(raw_reply, strict=False)
+                if isinstance(parsed, str):
+                    raw_reply = parsed.strip()
+                elif isinstance(parsed, dict):
+                    for key in ("reply", "message", "response", "text", "content"):
+                        val = parsed.get(key)
+                        if isinstance(val, str) and val.strip():
+                            raw_reply = val.strip()
+                            break
+            except ValueError:
+                pass
+
+        logger.info(
+            "Received CLIENT_KINDROID_REPLY (%d chars) for %s (%s)",
+            len(raw_reply),
+            thrall.thrall_name,
+            thrall.thrall_id,
+        )
         action = parse_action_response(raw_reply)
         await self.apply_action_command(thrall, action)
 
