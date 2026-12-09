@@ -91,6 +91,7 @@ class ThrallRecord(BaseModel):
     target_location_name: str | None = None
     equipped_weapon: str = "Fists"
     inventory: list[str] = Field(default_factory=list)
+    nearby_objects: list[str] = Field(default_factory=list)
     combat_target: str = CombatTargetPolicy.HOSTILE.value
     nearby_players_count: int = 0
     conversation_turns: dict[str, int] = Field(default_factory=dict)
@@ -112,6 +113,8 @@ class ActionCommand(BaseModel):
     move_target: Position | str | None = None
     equip_item: str | None = None
     combat_target: str | None = None
+    use_object: str | None = None
+    emote: str | None = None
     raw_response: str = ""
 
 
@@ -144,6 +147,8 @@ OutboxCommandType = Literal[
     "MOVE_TO",
     "EQUIP_WEAPON",
     "SET_TARGET",
+    "USE_OBJECT",
+    "PLAY_EMOTE",
     "CLIENT_KINDROID_REQUEST",
 ]
 

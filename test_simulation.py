@@ -682,12 +682,27 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
             assert req_cmds[0].payload["owner_steam_id"] == "player_A"
             assert req_cmds[0].payload["kin_id"] == "kin_ashley_01"
 
-            # Client submits reply back to server -> server broadcasts LOCAL_CHAT
+            # Client submits STATE_SYNC with nearby_objects, then replies with [USE: Bed] [EMOTE: Sleep]
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="STATE_SYNC",
+                    thrall_id="Thrall_New_99",
+                    payload={"nearby_objects": "Bed (4m), Chair (6m), Campfire (8m)"},
+                )
+            )
+            assert registry.get("Thrall_New_99").nearby_objects == [
+                "Bed (4m)",
+                "Chair (6m)",
+                "Campfire (8m)",
+            ]
+            # Client submits reply back to server -> server broadcasts LOCAL_CHAT + USE_OBJECT + PLAY_EMOTE
             await engine.handle_event(
                 InboxEvent(
                     event_type="CLIENT_KINDROID_REPLY",
                     thrall_id="Thrall_New_99",
-                    payload={"reply": '[CHAT: "Loud and clear, my key stays on your PC!"]'},
+                    payload={
+                        "reply": '[CHAT: "Loud and clear, my key stays on your PC!"] [USE: Bed] [EMOTE: Sleep]'
+                    },
                 )
             )
             reply_cmds = await ipc_bridge.drain_outbox()
@@ -696,6 +711,19 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
                 and "Loud and clear" in c.payload["message"]
                 for c in reply_cmds
             )
+            assert any(
+                c.command_type == "USE_OBJECT" and c.payload["object"] == "Bed"
+                for c in reply_cmds
+            )
+            assert any(
+                c.command_type == "PLAY_EMOTE" and c.payload["emote"] == "Sleep"
+                for c in reply_cmds
+            )
+            from http_bridge import format_command_as_line
+            use_cmd = next(c for c in reply_cmds if c.command_type == "USE_OBJECT")
+            emote_cmd = next(c for c in reply_cmds if c.command_type == "PLAY_EMOTE")
+            assert format_command_as_line(use_cmd) == "USE_OBJECT|Thrall_New_99|Bed"
+            assert format_command_as_line(emote_cmd) == "PLAY_EMOTE|Thrall_New_99|Sleep"
 
             # Player closes game -> CLIENT_LOCAL Kin goes offline (zero heartbeats / prompts)
             await engine.handle_event(

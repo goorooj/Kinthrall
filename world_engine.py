@@ -384,6 +384,11 @@ class WorldEngine:
                 if "inventory" in p
                 else (list(base_record.inventory) if base_record else [])
             ),
+            nearby_objects=(
+                self._parse_inventory_items(p["nearby_objects"])
+                if "nearby_objects" in p
+                else (list(base_record.nearby_objects) if base_record else [])
+            ),
             combat_target=str(
                 p.get("combat_target")
                 or (base_record.combat_target if base_record else "Hostile")
@@ -481,6 +486,8 @@ class WorldEngine:
             thrall.equipped_weapon = str(p["equipped_weapon"])
         if "inventory" in p:
             thrall.inventory = self._parse_inventory_items(p["inventory"])
+        if "nearby_objects" in p:
+            thrall.nearby_objects = self._parse_inventory_items(p["nearby_objects"])
         if "mode" in p:
             try:
                 thrall.mode = ThrallMode(str(p["mode"]).upper())
@@ -707,15 +714,26 @@ class WorldEngine:
         thrall.last_active_ts = now
         outbox_cmds: list[OutboxCommand] = []
 
-        if any((action.mode, action.move_target, action.equip_item, action.combat_target)):
+        if any(
+            (
+                action.mode,
+                action.move_target,
+                action.equip_item,
+                action.combat_target,
+                action.use_object,
+                action.emote,
+            )
+        ):
             logger.info(
-                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r",
+                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r",
                 thrall.thrall_name,
                 thrall.thrall_id,
                 action.mode.value if action.mode else None,
                 action.move_target,
                 action.equip_item,
                 action.combat_target,
+                action.use_object,
+                action.emote,
             )
 
         mode_emitted = False
@@ -820,6 +838,44 @@ class WorldEngine:
                     command_type="SET_TARGET",
                     thrall_id=thrall.thrall_id,
                     payload={"target": action.combat_target},
+                )
+            )
+
+        if action.use_object:
+            obj_name = action.use_object.strip()
+            if obj_name.upper() not in {"STOP", "NONE", "CANCEL", "LEAVE"}:
+                if thrall.mode == ThrallMode.FOLLOW:
+                    thrall.mode = ThrallMode.AUTONOMOUS
+                    replaced = False
+                    for cmd in outbox_cmds:
+                        if cmd.command_type == "SET_MODE":
+                            cmd.payload["mode"] = ThrallMode.AUTONOMOUS.value
+                            replaced = True
+                            break
+                    if not replaced:
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="SET_MODE",
+                                thrall_id=thrall.thrall_id,
+                                payload={"mode": ThrallMode.AUTONOMOUS.value},
+                            )
+                        )
+                thrall.target_pos = None
+                thrall.target_location_name = None
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="USE_OBJECT",
+                    thrall_id=thrall.thrall_id,
+                    payload={"object": obj_name},
+                )
+            )
+
+        if action.emote:
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="PLAY_EMOTE",
+                    thrall_id=thrall.thrall_id,
+                    payload={"emote": action.emote.strip()},
                 )
             )
 

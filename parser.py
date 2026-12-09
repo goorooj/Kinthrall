@@ -202,6 +202,7 @@ def build_system_prompt(
         else "None nearby"
     )
     inv_str = ", ".join(thrall.inventory) if thrall.inventory else "Empty"
+    objects_str = ", ".join(thrall.nearby_objects) if thrall.nearby_objects else "None detected"
 
     system_block = (
         "[SYSTEM CONTEXT — CONAN EXILES EXILED LANDS]\n"
@@ -210,6 +211,7 @@ def build_system_prompt(
         f"State: Mode={thrall.mode.value} | Location={location_label} {thrall.current_pos.format_short()} "
         f"| Travel={travel_status} | Weapon={thrall.equipped_weapon} "
         f"| Inventory={inv_str} "
+        f"| NearbyObjects={objects_str} "
         f"| CombatStance={thrall.combat_target} | Time={time_of_day} "
         f"| NearbyPlayers={players_note} | NearbyCompanions={nearby_str}\n"
         f"Known Landmarks: {loc_sample}\n"
@@ -217,6 +219,8 @@ def build_system_prompt(
         '  [CHAT: "Spoken text to broadcast in local chat"]\n'
         "  [MODE: AUTONOMOUS] or [MODE: FOLLOW] or [MODE: GUARD]\n"
         "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST/NE/NW/SE/SW 15m] or [MOVE: LocationName] (1m = 100 UE units; prefer direction+meters; never combine [MOVE] with [MODE: FOLLOW])\n"
+        "  [USE: ObjectName] (walk to and use an object from NearbyObjects, e.g. [USE: Bed], [USE: Chair], or [USE: Stop] to stop using)\n"
+        "  [EMOTE: EmoteName] (e.g. Sit, Sleep, WarmHands, Eat, Drink, Cheer, Dance, Wave, Stop)\n"
         "  [EQUIP: WeaponTypeOrName]\n"
         "  [TARGET: Hostile | Passive | Clear]\n"
         "Only include tags when you want to speak or take that action.\n"
@@ -268,6 +272,8 @@ def parse_action_response(
     move_target: Position | str | None = None
     equip_item: str | None = None
     combat_target: str | None = None
+    use_object: str | None = None
+    emote: str | None = None
 
     for match in _TAG_BLOCK_RE.finditer(raw_text):
         tag = match.group("tag").strip().upper()
@@ -290,6 +296,10 @@ def parse_action_response(
             equip_item = value
         elif tag == "TARGET":
             combat_target = _TARGET_MAP.get(value.upper(), value)
+        elif tag == "USE":
+            use_object = value
+        elif tag == "EMOTE":
+            emote = value
 
     # Strip every [TAG: ...] block cleanly from spoken prose
     stripped_prose = _TAG_BLOCK_RE.sub("", raw_text)
@@ -309,5 +319,7 @@ def parse_action_response(
         move_target=move_target,
         equip_item=equip_item,
         combat_target=combat_target,
+        use_object=use_object,
+        emote=emote,
         raw_response=raw_text,
     )

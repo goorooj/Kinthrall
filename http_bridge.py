@@ -77,6 +77,12 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
     if ctype == "SET_TARGET":
         return "|".join(["SET_TARGET", tid, _clean_field(p.get("target", "Hostile"))])
 
+    if ctype == "USE_OBJECT":
+        return "|".join(["USE_OBJECT", tid, _clean_field(p.get("object", ""))])
+
+    if ctype == "PLAY_EMOTE":
+        return "|".join(["PLAY_EMOTE", tid, _clean_field(p.get("emote", ""))])
+
     if ctype == "SPAWN_OR_TELEPORT":
         pos = p.get("pos") or {}
         tpos = p.get("target_pos")
