@@ -220,7 +220,7 @@ def build_system_prompt(
         "  [MODE: AUTONOMOUS] or [MODE: FOLLOW] or [MODE: GUARD]\n"
         "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST/NE/NW/SE/SW 15m] or [MOVE: LocationName] (1m = 100 UE units; prefer direction+meters; never combine [MOVE] with [MODE: FOLLOW])\n"
         "  [USE: ObjectName] (walk to and use an object from NearbyObjects, e.g. [USE: Bed], [USE: Chair], or [USE: Stop] to stop using)\n"
-        "  [EMOTE: EmoteName] (e.g. Sit, Sleep, WarmHands, Eat, Drink, Cheer, Dance, Wave, Stop)\n"
+        "  [EMOTE: EmoteName] (standalone, works anywhere: Sit, Sleep, Eat, Drink, Dance, Cheer, Wave, Bow, Salute, Kneel, Laugh, Clap, Sulk, Lean, Pray, Kiss, Lounge, Yawn, HandsOnHips, Stop)\n"
         "  [EQUIP: WeaponTypeOrName]\n"
         "  [TARGET: Hostile | Passive | Clear]\n"
         "Only include tags when you want to speak or take that action.\n"
