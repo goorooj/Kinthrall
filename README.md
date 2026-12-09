@@ -1,9 +1,11 @@
 # Kinthrall — ConanKindroidBridge
 
-**Kinthrall** is the companion Python 3.11+ middleware for the **ConanKindroidBridge** mod for **Conan Exiles Enhanced (UE 5.8.2)**. It links in-game thralls to [Kindroid](https://kindroid.ai/) AI companions for live 2-way local chat, autonomous actions, and persistent world awareness.
+**Kinthrall** is the companion Python 3.11+ middleware for the **[ConanKindroidBridge](https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294)** mod for **Conan Exiles Enhanced (UE 5.8.2)**. It links in-game thralls to [Kindroid](https://kindroid.ai/) AI companions for live 2-way local chat, autonomous actions, Living Settlements furniture use, emotes, and persistent world awareness.
+
+- **Steam Workshop Mod:** https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294 (Workshop ID: `3853517294`)
 
 > **Who needs this?**
-> - **Players joining a Dedicated Server** only need the `ConanKindroidBridge.pak` mod (e.g., from Steam Workshop). They do **not** need Python or this bridge.
+> - **Players joining a Dedicated Server** only need the mod from [Steam Workshop (`3853517294`)](https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294). They do **not** need Python or this bridge.
 > - **Only the Dedicated Server host** (or a **Single-Player / Co-op host**) runs this bridge on the same machine as the game/server.
 
 ---
@@ -45,11 +47,8 @@ KINDROID_API_KEY=kn_your_key_here
 
 ### 2. Install the Mod & Whitelist Localhost HTTP
 
-1. Copy **`mod/ConanKindroidBridge.pak`** from this repo into:
-   ```text
-   <DedicatedServer>\ConanSandbox\Mods\ConanKindroidBridge.pak
-   ```
-   and add it to `<DedicatedServer>\ConanSandbox\Mods\modlist.txt`.
+1. **Steam Workshop (Recommended):** Subscribe to **[Kindroid Bridge for Conan Exiles Enhanced (`3853517294`)](https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294)** — or add `3853517294` to your Dedicated Server Launcher Mod List.
+   *(Manual alternative: copy `mod/ConanKindroidBridge.pak` from this repo into `<DedicatedServer>\ConanSandbox\Mods\ConanKindroidBridge.pak` and add it to `modlist.txt`.)*
 2. Copy **`ModHttp.ini`** from this repo into:
    ```text
    <DedicatedServer>\ConanSandbox\Saved\Config\WindowsServer\ModHttp.ini
