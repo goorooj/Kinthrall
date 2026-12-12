@@ -676,6 +676,23 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
             assert move_cmd.payload["pos"]["y"] == 500.0
             assert registry.get("Thrall_New_99").mode == ThrallMode.AUTONOMOUS
 
+            # B2. Combined EQUIP + TARGET + MODE + MOVE + CHAT must emit EQUIP_WEAPON,
+            # SET_TARGET, and SET_MODE before MOVE_TO so weapon/stance changes don't cancel UE5 MoveTo.
+            combined = parse_action_response(
+                '[CHAT: "Northwest. On it."] [EQUIP: Star Metal Great Sword] '
+                "[MODE: AUTONOMOUS] [MOVE: NW 30m] [TARGET: Hostile]"
+            )
+            await engine.apply_action_command(registry.get("Thrall_New_99"), combined)
+            ordered_cmds = await ipc_bridge.drain_outbox()
+            ordered_types = [c.command_type for c in ordered_cmds]
+            assert ordered_types == [
+                "EQUIP_WEAPON",
+                "SET_TARGET",
+                "SET_MODE",
+                "MOVE_TO",
+                "LOCAL_CHAT",
+            ], f"Unexpected command order: {ordered_types}"
+
             # C. Switch to CLIENT_LOCAL privacy mode -> revokes server key, delegates prompt to client, goes offline on quit
             await engine.handle_event(
                 InboxEvent(

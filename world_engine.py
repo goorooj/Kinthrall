@@ -736,6 +736,29 @@ class WorldEngine:
                 action.emote,
             )
 
+        # Emit weapon equip and combat stance BEFORE mode/movement commands so
+        # UE5 weapon-swap animations or engagement updates never cancel an active
+        # FuncomMoveToLocation started in the same outbox poll batch.
+        if action.equip_item:
+            thrall.equipped_weapon = action.equip_item
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="EQUIP_WEAPON",
+                    thrall_id=thrall.thrall_id,
+                    payload={"weapon": action.equip_item},
+                )
+            )
+
+        if action.combat_target:
+            thrall.combat_target = action.combat_target
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="SET_TARGET",
+                    thrall_id=thrall.thrall_id,
+                    payload={"target": action.combat_target},
+                )
+            )
+
         mode_emitted = False
         if action.mode is not None:
             thrall.mode = action.mode
@@ -820,26 +843,6 @@ class WorldEngine:
                         },
                     )
                 )
-
-        if action.equip_item:
-            thrall.equipped_weapon = action.equip_item
-            outbox_cmds.append(
-                OutboxCommand(
-                    command_type="EQUIP_WEAPON",
-                    thrall_id=thrall.thrall_id,
-                    payload={"weapon": action.equip_item},
-                )
-            )
-
-        if action.combat_target:
-            thrall.combat_target = action.combat_target
-            outbox_cmds.append(
-                OutboxCommand(
-                    command_type="SET_TARGET",
-                    thrall_id=thrall.thrall_id,
-                    payload={"target": action.combat_target},
-                )
-            )
 
         if action.use_object:
             obj_name = action.use_object.strip()
