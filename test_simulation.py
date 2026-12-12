@@ -599,7 +599,8 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
             assert len(registry) == 1
             assert key_vault.resolve_key(owner_id="player_A") == "kn_player_a_secret_key"
 
-            # Re-register same kin_id with new actor ID + renamed name -> old ghost MUST disappear
+            # Re-register same kin_id with new actor ID, renamed name, AND changed Funcom suffix
+            # -> old ghost MUST still disappear even when owner_steam_id suffix differs
             await engine.handle_event(
                 InboxEvent(
                     event_type="KIN_REGISTER",
@@ -607,7 +608,7 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
                     payload={
                         "thrall_name": "Ashley",
                         "kin_id": "kin_ashley_01",
-                        "owner_steam_id": "player_A",
+                        "owner_steam_id": "player_A#06087",
                         "mode": "FOLLOW",
                         "current_pos": {"x": 1000.0, "y": 2000.0, "z": 50.0},
                         "nearby_players_count": 1,
@@ -618,6 +619,34 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
             assert registry.get("Thrall_Old_0") is None
             assert registry.get("Thrall_New_99") is not None
             assert registry.get("Thrall_New_99").thrall_name == "Ashley"
+
+            # Also verify KinRegistry.load() prunes stale duplicate kin_id entries on startup
+            dup_path = tmp / "dup_registry.json"
+            dup_path.write_text(
+                json.dumps(
+                    {
+                        "Thrall_Ghost_1": {
+                            "thrall_id": "Thrall_Ghost_1",
+                            "thrall_name": "Ashley",
+                            "kin_id": "kin_ashley_01",
+                            "owner_steam_id": "wyldcat#88664",
+                            "last_active_ts": 100.0,
+                        },
+                        "Thrall_Live_2": {
+                            "thrall_id": "Thrall_Live_2",
+                            "thrall_name": "Ashley",
+                            "kin_id": "kin_ashley_01",
+                            "owner_steam_id": "wyldcat#06087",
+                            "last_active_ts": 500.0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cleaned_reg = KinRegistry(dup_path)
+            assert len(cleaned_reg) == 1, f"Expected startup dedup size 1, got {len(cleaned_reg)}"
+            assert cleaned_reg.get("Thrall_Ghost_1") is None
+            assert cleaned_reg.get("Thrall_Live_2") is not None
 
             # Live rename via STATE_SYNC
             await engine.handle_event(

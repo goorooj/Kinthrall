@@ -170,7 +170,36 @@ class KinRegistry:
             except Exception as exc:
                 logger.warning("Skipping invalid registry entry %s: %s", thrall_id, exc)
 
+        # Deduplicate any stale/ghost records sharing the same globally-unique kin_id
+        # (keeping the most recently active entry).
+        by_kin: dict[str, ThrallRecord] = {}
+        pruned: list[ThrallRecord] = []
+        for record in loaded.values():
+            key = record.kin_id.strip()
+            if not key:
+                continue
+            prev = by_kin.get(key)
+            if prev is None:
+                by_kin[key] = record
+            elif record.last_active_ts >= prev.last_active_ts:
+                pruned.append(prev)
+                by_kin[key] = record
+            else:
+                pruned.append(record)
+
+        for ghost in pruned:
+            loaded.pop(ghost.thrall_id, None)
+            logger.warning(
+                "Pruned stale duplicate Kin %s (%r, owner=%r, kin_id=%s) on startup",
+                ghost.thrall_id,
+                ghost.thrall_name,
+                ghost.owner_steam_id,
+                ghost.kin_id,
+            )
+
         self._records = loaded
+        if pruned:
+            self.save()
         logger.info(
             "Loaded %d registered Kin(s) from %s",
             len(self._records),
@@ -218,9 +247,13 @@ class KinRegistry:
         *,
         exclude_thrall_id: str | None = None,
     ) -> list[ThrallRecord]:
-        """Return any existing records sharing *kin_id* for the same owner (or unowned)."""
+        """Return any existing records sharing *kin_id* (globally unique per Kindroid).
+
+        Matches regardless of *owner_steam_id* so Funcom ``#NNNNN`` suffix changes
+        or server/singleplayer transfers never leave a stale ghost Kin behind.
+        """
+        _ = owner_steam_id
         target_kin = kin_id.strip()
-        target_owner = owner_steam_id.strip()
         if not target_kin:
             return []
         matches: list[ThrallRecord] = []
@@ -229,9 +262,7 @@ class KinRegistry:
                 continue
             if rec.kin_id.strip() != target_kin:
                 continue
-            rec_owner = rec.owner_steam_id.strip()
-            if not target_owner or not rec_owner or rec_owner == target_owner:
-                matches.append(rec)
+            matches.append(rec)
         matches.sort(key=lambda r: r.last_active_ts, reverse=True)
         return matches
 
