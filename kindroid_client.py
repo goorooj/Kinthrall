@@ -110,9 +110,18 @@ class KindroidClient:
             "Authorization": f"Bearer {effective_key}",
             "Content-Type": "application/json",
         }
+        safe_message = message
+        if len(safe_message) > 3990:
+            logger.warning(
+                "Truncating oversized Kindroid prompt (%d -> 3990 chars) for kin_id=%s",
+                len(safe_message),
+                kin_id,
+            )
+            safe_message = safe_message[:3987].rstrip() + "..."
+
         payload: dict[str, str] = {
             "ai_id": kin_id,
-            "message": message,
+            "message": safe_message,
         }
 
         lock = self._get_lock(kin_id)

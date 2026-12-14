@@ -89,6 +89,22 @@ def test_action_tag_parser() -> None:
     assert cmd3.equip_item == "Iron Spear"
     assert cmd3.combat_target == "Clear"
 
+    # Oversized prompts must stay within Kindroid's 4000-char API limit
+    from models import ThrallRecord
+    from parser import build_system_prompt
+    dummy_rec = ThrallRecord(
+        thrall_id="t1",
+        thrall_name="Clara",
+        kin_id="k1",
+        current_pos=Position(x=0.0, y=0.0, z=0.0),
+    )
+    huge_prompt = build_system_prompt(
+        dummy_rec,
+        "A" * 5000,
+        location_label="at Base",
+    )
+    assert len(huge_prompt) <= 4000 and huge_prompt.endswith("...")
+
     logger.info("PASS: Action tag parser verified.")
 
 
@@ -840,11 +856,13 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
             )
             assert registry.get("Thrall_New_99").is_online
 
-            # Post-restart auto-rebind of a CLIENT_LOCAL Kin must start offline until owner joins
+            # Post-restart auto-rebind of a CLIENT_LOCAL Kin when owner is ALREADY online
+            # (e.g. player logged in first, then their sector streamed in the thrall):
+            # must preserve online status so PLAYER_CHAT is NOT silently dropped!
             await engine.handle_event(
                 InboxEvent(
                     event_type="KIN_REGISTER",
-                    thrall_id="Thrall_Restarted_100",
+                    thrall_id="Thrall_StreamedIn_100",
                     payload={
                         "thrall_name": "Ashley the Bold",
                         "kin_id": "kin_ashley_01",
@@ -858,7 +876,37 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
                 )
             )
             assert len(registry) == 1
-            rebound_local = registry.get("Thrall_Restarted_100")
+            rebound_online = registry.get("Thrall_StreamedIn_100")
+            assert rebound_online is not None
+            assert rebound_online.key_mode == KeyHostingMode.CLIENT_LOCAL
+            assert rebound_online.is_online
+
+            # Post-restart auto-rebind of a CLIENT_LOCAL Kin when owner is NOT online
+            # (e.g. server booted before player logged in) must stay offline until owner joins.
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CLIENT_OFFLINE",
+                    payload={"owner_steam_id": "player_A"},
+                )
+            )
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="Thrall_Restarted_101",
+                    payload={
+                        "thrall_name": "Ashley the Bold",
+                        "kin_id": "kin_ashley_01",
+                        "owner_steam_id": "player_A",
+                        "key_mode": "CLIENT_LOCAL",
+                        "mode": "GUARD",
+                        "current_pos": {"x": 1000.0, "y": 2000.0, "z": 50.0},
+                        "nearby_players_count": 1,
+                        "auto_rebind": True,
+                    },
+                )
+            )
+            assert len(registry) == 1
+            rebound_local = registry.get("Thrall_Restarted_101")
             assert rebound_local is not None
             assert rebound_local.key_mode == KeyHostingMode.CLIENT_LOCAL
             assert not rebound_local.is_online

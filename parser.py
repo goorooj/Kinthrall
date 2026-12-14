@@ -226,7 +226,12 @@ def build_system_prompt(
         "Only include tags when you want to speak or take that action.\n"
         "[END SYSTEM CONTEXT]\n\n"
     )
-    return f"{system_block}{event_prompt.strip()}"
+    full_prompt = f"{system_block}{event_prompt.strip()}"
+    # Kindroid API enforces a 4000-character hard limit on "message"
+    max_len = 3950
+    if len(full_prompt) > max_len:
+        full_prompt = full_prompt[: max_len - 3].rstrip() + "..."
+    return full_prompt
 
 
 def _unquote(raw_value: str) -> str:

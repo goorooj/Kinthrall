@@ -81,6 +81,7 @@ class WorldEngine:
 
         self._prompt_queue: asyncio.Queue[PromptJob] = asyncio.Queue()
         self._in_flight_tasks: set[asyncio.Task[Any]] = set()
+        self._online_owners: set[str] = set()
         self._stop_event = asyncio.Event()
 
     def request_stop(self) -> None:
@@ -363,11 +364,20 @@ class WorldEngine:
         auto_rebind = bool(p.get("auto_rebind", False))
         if "owner_online" in p:
             owner_online = bool(p["owner_online"])
+            if owner_id:
+                if owner_online:
+                    self._online_owners.add(owner_id)
+                else:
+                    self._online_owners.discard(owner_id)
         elif auto_rebind:
-            # Post-restart auto-rebind: don't mark CLIENT_LOCAL owner online until they log in.
-            owner_online = False
+            # Post-restart auto-rebind: keep CLIENT_LOCAL online if the owner has
+            # already announced PLAYER_CLIENT_ONLINE in this session (e.g. thrall
+            # streamed in after player login); otherwise wait until they log in.
+            owner_online = bool(owner_id and owner_id in self._online_owners)
         else:
             owner_online = True
+            if owner_id:
+                self._online_owners.add(owner_id)
 
         record = ThrallRecord(
             thrall_id=thrall_id,
@@ -437,12 +447,13 @@ class WorldEngine:
                     persist=True,
                 )
         logger.info(
-            "%s Kin thrall_id=%s name=%r kin_id=%s key_mode=%s at %s",
+            "%s Kin thrall_id=%s name=%r kin_id=%s key_mode=%s owner_online=%s at %s",
             "Auto-rebound" if auto_rebind else "Registered",
             record.thrall_id,
             record.thrall_name,
             record.kin_id,
             record.key_mode.value,
+            record.owner_online,
             record.current_pos.format_short(),
         )
 
@@ -591,15 +602,21 @@ class WorldEngine:
             ]
 
         if not recipients:
-            logger.debug("PLAYER_CHAT had no matching thralls in range.")
+            logger.info(
+                "PLAYER_CHAT from %r ignored: no matching registered thrall (thrall_id=%r).",
+                player_name,
+                explicit_id,
+            )
             return
 
         for thrall in recipients:
             if not thrall.is_online:
-                logger.debug(
-                    "Ignoring PLAYER_CHAT for offline CLIENT_LOCAL Kin %s (%s)",
+                logger.info(
+                    "Ignoring PLAYER_CHAT from %r for offline CLIENT_LOCAL Kin %s (%s, owner=%r)",
+                    player_name,
                     thrall.thrall_name,
                     thrall.thrall_id,
+                    thrall.owner_steam_id,
                 )
                 continue
             if "inventory" in p:
@@ -699,8 +716,14 @@ class WorldEngine:
             logger.warning("PLAYER_CLIENT_%s missing owner_steam_id", "ONLINE" if online else "OFFLINE")
             return
 
+        if online:
+            self._online_owners.add(owner_id)
+        else:
+            self._online_owners.discard(owner_id)
+
+        matching = self.registry.find_by_owner(owner_id)
         changed = 0
-        for thrall in self.registry.find_by_owner(owner_id):
+        for thrall in matching:
             if thrall.key_mode != KeyHostingMode.CLIENT_LOCAL:
                 continue
             if thrall.owner_online != online:
@@ -713,6 +736,13 @@ class WorldEngine:
                 owner_id,
                 "ONLINE" if online else "OFFLINE",
                 changed,
+            )
+        else:
+            logger.info(
+                "Player %r is now %s (matched %d Kin(s), no state change)",
+                owner_id,
+                "ONLINE" if online else "OFFLINE",
+                len(matching),
             )
 
     # ------------------------------------------------------------------
