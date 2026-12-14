@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from config import BridgeConfig
+from dd_poses import STOP_KEYWORDS, DeviousDesiresCatalog
 from ipc_bridge import IPCBridge
 from key_vault import KeyVault
 from kindroid_client import KindroidAPIError, KindroidClient
@@ -82,7 +83,14 @@ class WorldEngine:
         self._prompt_queue: asyncio.Queue[PromptJob] = asyncio.Queue()
         self._in_flight_tasks: set[asyncio.Task[Any]] = set()
         self._online_owners: set[str] = set()
+        self.active_addons: set[str] = set()
+        self.dd_catalog: DeviousDesiresCatalog = DeviousDesiresCatalog()
         self._stop_event = asyncio.Event()
+
+    @property
+    def dd_addon_active(self) -> bool:
+        """Whether the optional Kinthrall_DeviousDesires addon mod has registered."""
+        return "devious_desires" in self.active_addons
 
     def request_stop(self) -> None:
         """Signal all background loops to terminate cleanly."""
@@ -137,6 +145,7 @@ class WorldEngine:
             nearby_kins=nearby_names,
             known_locations=self.locations.names,
             time_of_day=current_time_of_day(),
+            dd_addon_active=self.dd_addon_active,
         )
 
         # Client-local privacy mode: API key never leaves the owning player's PC.
@@ -276,6 +285,10 @@ class WorldEngine:
             self._handle_player_presence(event, online=True)
         elif etype == "PLAYER_CLIENT_OFFLINE":
             self._handle_player_presence(event, online=False)
+        elif etype == "ADDON_REGISTER":
+            self._handle_addon_register(event)
+        elif etype == "POSE_EVENT":
+            self._handle_pose_event(event, now)
         else:
             logger.warning("Unhandled inbox event type: %s", etype)
 
@@ -626,6 +639,7 @@ class WorldEngine:
             if "thrall_name" in p and p["thrall_name"]:
                 thrall.thrall_name = str(p["thrall_name"]).strip()
             thrall.last_human_chat_ts = now
+            thrall.last_chat_player_name = player_name
             # Human speaking breaks AI-to-AI anti-loop caps for this thrall
             self._reset_all_pairs_for_thrall(thrall)
             self.enqueue_prompt(
@@ -745,6 +759,196 @@ class WorldEngine:
                 len(matching),
             )
 
+    def _handle_addon_register(self, event: InboxEvent) -> None:
+        """Activate an optional companion mod (e.g. Kinthrall_DeviousDesires)."""
+        addon_id = str(
+            event.payload.get("addon_id")
+            or event.payload.get("addon")
+            or event.payload.get("name")
+            or ""
+        ).strip().lower()
+        version = str(event.payload.get("version", "")).strip()
+        if not addon_id:
+            logger.warning("ADDON_REGISTER missing addon_id: %r", event)
+            return
+        self.active_addons.add(addon_id)
+        logger.info(
+            "Registered optional addon %r%s (active_addons=%s)",
+            addon_id,
+            f" v{version}" if version else "",
+            sorted(self.active_addons),
+        )
+
+    def _find_kin_by_name(
+        self,
+        name_query: str,
+        *,
+        exclude_thrall_id: str = "",
+        exclude_kin_id: str = "",
+    ) -> ThrallRecord | None:
+        """Resolve a registered online Kin by character name (exact or prefix/substring)."""
+        q = name_query.strip().lower()
+        if not q or q == "nearest":
+            return None
+        partial: ThrallRecord | None = None
+        for rec in self.registry.all():
+            if rec.thrall_id == exclude_thrall_id or rec.kin_id == exclude_kin_id:
+                continue
+            if not rec.is_online:
+                continue
+            rn = rec.thrall_name.strip().lower()
+            if rn == q:
+                return rec
+            if partial is None and (q in rn or rn in q):
+                partial = rec
+        return partial
+
+    def _clear_partner_link(self, thrall: ThrallRecord) -> ThrallRecord | None:
+        """Clear reciprocal partner pose state if *thrall* was paired with another Kin."""
+        partner_id = thrall.active_partner_id
+        thrall.active_partner_id = ""
+        thrall.active_partner_name = ""
+        if not partner_id:
+            return None
+        partner = self.registry.get(partner_id)
+        if partner is not None and partner.active_partner_id == thrall.thrall_id:
+            partner.active_pose = ""
+            partner.active_partner_id = ""
+            partner.active_partner_name = ""
+            return partner
+        return None
+
+    def _handle_pose_event(self, event: InboxEvent, now: float) -> None:
+        """Process live UE5 pose feedback (started, stopped, partner left, partner not found)."""
+        thrall_id = self._resolve_event_thrall_id(event)
+        if not thrall_id:
+            return
+        thrall = self.registry.get(thrall_id)
+        if thrall is None:
+            return
+
+        p = event.payload
+        status = str(p.get("status", "")).strip().upper()
+        label = str(p.get("label", p.get("pose", ""))).strip()
+        partner_name = str(p.get("partner_name", "")).strip()
+
+        if status in ("STARTED", "PARTNER_STARTED"):
+            thrall.active_pose = (
+                f"Partner: {label} ({partner_name})" if partner_name else (label or thrall.active_pose)
+            )
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info("Pose feedback %s for %s: %s", status, thrall.thrall_name, thrall.active_pose)
+        elif status in ("STOPPED", "PARTNER_LEFT"):
+            prev_pose = label or thrall.active_pose
+            prev_partner = partner_name or thrall.active_partner_name
+            thrall.active_pose = ""
+            self._clear_partner_link(thrall)
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info("Pose feedback %s for %s (was %r)", status, thrall.thrall_name, prev_pose)
+            if status == "PARTNER_LEFT" and thrall.is_online:
+                who = prev_partner or "Your partner"
+                scene_desc = f" the '{prev_pose}' scene" if prev_pose else " the pose"
+                self.enqueue_prompt(
+                    thrall.thrall_id,
+                    f"[World Event]: {who} stepped away, ending{scene_desc}. You are standing freely again.",
+                    source="pose_feedback",
+                )
+        elif status == "PARTNER_NOT_FOUND":
+            thrall.active_pose = ""
+            self._clear_partner_link(thrall)
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info(
+                "Pose feedback PARTNER_NOT_FOUND for %s (scene=%r partner=%r)",
+                thrall.thrall_name,
+                label,
+                partner_name,
+            )
+            if thrall.is_online:
+                who = partner_name or "your partner"
+                self.enqueue_prompt(
+                    thrall.thrall_id,
+                    f"[World Event]: You tried to start '{label or 'partner pose'}' with {who}, "
+                    "but they were not close enough right now.",
+                    source="pose_feedback",
+                )
+        elif status == "EQUIP_ON_OK":
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info(
+                "Equip-on-partner succeeded: %s equipped %r onto %r",
+                thrall.thrall_name,
+                label,
+                partner_name,
+            )
+            partner_kin = self._find_kin_by_name(
+                partner_name,
+                exclude_thrall_id=thrall.thrall_id,
+                exclude_kin_id=thrall.kin_id,
+            )
+            if partner_kin is not None and partner_kin.is_online:
+                self._notify_kin_partner_equip(thrall, partner_kin, label or "an item")
+        elif status == "EQUIP_ON_FAILED":
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info(
+                "Equip-on-partner failed: %s could not equip %r onto %r",
+                thrall.thrall_name,
+                label,
+                partner_name,
+            )
+            if thrall.is_online:
+                who = partner_name or "your partner"
+                self.enqueue_prompt(
+                    thrall.thrall_id,
+                    f"[World Event]: You tried to equip '{label or 'that item'}' on {who}, "
+                    "but it failed (either it is not in your backpack, they are too far away, "
+                    "or the equipment slot is already occupied/blocked).",
+                    source="pose_feedback",
+                )
+
+    @staticmethod
+    def _parse_equip_on_arg(raw_arg: str, default_partner: str) -> tuple[str, str]:
+        """Parse ``ItemName | PartnerName`` (or ``ItemName on PartnerName``) into ``(item, partner)``."""
+        text = raw_arg.strip()
+        parts = [p.strip() for p in text.split("|") if p.strip()]
+        if len(parts) == 1 and " on " in text.lower():
+            idx = text.lower().rfind(" on ")
+            parts = [text[:idx].strip(), text[idx + 4 :].strip()]
+        elif len(parts) == 1 and "," in text:
+            parts = [p.strip() for p in text.split(",") if p.strip()]
+        item_name = parts[0] if parts else ""
+        partner_name = parts[1] if len(parts) >= 2 else (default_partner or "NEAREST")
+        return item_name, partner_name
+
+    @staticmethod
+    def _parse_partner_pose_arg(raw_arg: str, default_partner: str) -> tuple[str, str, bool]:
+        """Parse ``SceneName | PartnerName [| swap]`` into ``(scene, partner, swap_roles)``."""
+        text = raw_arg.strip()
+        swap = False
+        parts = [p.strip() for p in text.split("|") if p.strip()]
+        if len(parts) == 1 and " with " in text.lower():
+            idx = text.lower().rfind(" with ")
+            parts = [text[:idx].strip(), text[idx + 6 :].strip()]
+        elif len(parts) == 1 and "," in text:
+            parts = [p.strip() for p in text.split(",") if p.strip()]
+
+        cleaned: list[str] = []
+        for part in parts:
+            low = part.lower()
+            if low in {"swap", "swapped", "as a", "role a", "dom", "top", "giver", "carrier"}:
+                swap = True
+            elif low in {"as b", "role b", "sub", "bottom", "receiver", "carried"}:
+                swap = False
+            else:
+                cleaned.append(part)
+
+        scene_query = cleaned[0] if cleaned else ""
+        partner_name = cleaned[1] if len(cleaned) >= 2 else (default_partner or "NEAREST")
+        return scene_query, partner_name, swap
+
     # ------------------------------------------------------------------
     # Action Application & Outbox Emission
     # ------------------------------------------------------------------
@@ -767,10 +971,15 @@ class WorldEngine:
                 action.combat_target,
                 action.use_object,
                 action.emote,
+                action.pose,
+                action.arm_pose,
+                action.face_expression,
+                action.partner_pose,
+                action.equip_on_partner,
             )
         ):
             logger.info(
-                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r",
+                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r",
                 thrall.thrall_name,
                 thrall.thrall_id,
                 action.mode.value if action.mode else None,
@@ -779,6 +988,11 @@ class WorldEngine:
                 action.combat_target,
                 action.use_object,
                 action.emote,
+                action.pose,
+                action.arm_pose,
+                action.face_expression,
+                action.partner_pose,
+                action.equip_on_partner,
             )
 
         # Emit weapon equip and combat stance BEFORE mode/movement commands so
@@ -927,6 +1141,197 @@ class WorldEngine:
                 )
             )
 
+        # Clear tracked DD pose if moving, following, or using furniture without starting a new pose
+        if (
+            (action.move_target is not None or action.use_object or action.mode == ThrallMode.FOLLOW)
+            and not action.pose
+            and not action.partner_pose
+        ):
+            thrall.active_pose = ""
+            self._clear_partner_link(thrall)
+
+        partner_scene_note_for_kin: tuple[str, str] | None = None  # (partner_thrall_id, scene_label)
+
+        # Devious Desires addon pose commands (active ONLY when Kinthrall_DeviousDesires registered)
+        if self.dd_addon_active:
+            if action.pose:
+                raw_pose = action.pose.strip()
+                if raw_pose.upper() in STOP_KEYWORDS:
+                    thrall.active_pose = ""
+                    self._clear_partner_link(thrall)
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="PLAY_POSE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"layer": "STOP", "montage": "", "label": "Stop"},
+                        )
+                    )
+                else:
+                    matched = self.dd_catalog.resolve_solo_pose(raw_pose)
+                    if matched is not None:
+                        self._clear_partner_link(thrall)
+                        thrall.active_pose = matched.name
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="PLAY_POSE",
+                                thrall_id=thrall.thrall_id,
+                                payload={
+                                    "layer": matched.layer,
+                                    "montage": matched.asset_path,
+                                    "label": matched.name,
+                                },
+                            )
+                        )
+                    else:
+                        logger.warning(
+                            "Unknown DD solo pose %r requested by %s; ignoring.",
+                            raw_pose,
+                            thrall.thrall_name,
+                        )
+
+            if action.arm_pose:
+                raw_arms = action.arm_pose.strip()
+                if raw_arms.upper() in STOP_KEYWORDS:
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="PLAY_POSE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"layer": "STOP_ARMS", "montage": "", "label": "Stop Arms"},
+                        )
+                    )
+                else:
+                    matched_arm = self.dd_catalog.resolve_arm_pose(raw_arms)
+                    if matched_arm is not None:
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="PLAY_POSE",
+                                thrall_id=thrall.thrall_id,
+                                payload={
+                                    "layer": matched_arm.layer,
+                                    "montage": matched_arm.asset_path,
+                                    "label": matched_arm.name,
+                                },
+                            )
+                        )
+                    else:
+                        logger.warning(
+                            "Unknown DD arm pose %r requested by %s; ignoring.",
+                            raw_arms,
+                            thrall.thrall_name,
+                        )
+
+            if action.face_expression:
+                raw_face = action.face_expression.strip()
+                if raw_face.upper() in STOP_KEYWORDS:
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="PLAY_POSE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"layer": "STOP_FACE", "montage": "", "label": "Stop Face"},
+                        )
+                    )
+                else:
+                    face_matches = self.dd_catalog.resolve_face(raw_face)
+                    if face_matches:
+                        for fm in face_matches:
+                            outbox_cmds.append(
+                                OutboxCommand(
+                                    command_type="PLAY_POSE",
+                                    thrall_id=thrall.thrall_id,
+                                    payload={
+                                        "layer": fm.layer,
+                                        "montage": fm.asset_path,
+                                        "label": fm.name,
+                                    },
+                                )
+                            )
+                    else:
+                        logger.warning(
+                            "Unknown DD face expression %r requested by %s; ignoring.",
+                            raw_face,
+                            thrall.thrall_name,
+                        )
+
+            if action.partner_pose:
+                scene_q, partner_name, swap_roles = self._parse_partner_pose_arg(
+                    action.partner_pose,
+                    thrall.last_chat_player_name,
+                )
+                if scene_q.upper() in STOP_KEYWORDS:
+                    thrall.active_pose = ""
+                    self._clear_partner_link(thrall)
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="PLAY_POSE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"layer": "STOP", "montage": "", "label": "Stop"},
+                        )
+                    )
+                else:
+                    scene = self.dd_catalog.resolve_partner_scene(scene_q)
+                    if scene is not None:
+                        self._clear_partner_link(thrall)
+                        thrall_montage = scene.actor_a_path if swap_roles else scene.actor_b_path
+                        partner_montage = scene.actor_b_path if swap_roles else scene.actor_a_path
+                        thrall.active_pose = f"Partner: {scene.name} ({partner_name})"
+                        thrall.active_partner_name = partner_name
+
+                        # If the target partner is another registered online Kin, sync their state
+                        # and record feedback so they know they are now in this 2-actor scene together!
+                        partner_kin = self._find_kin_by_name(
+                            partner_name,
+                            exclude_thrall_id=thrall.thrall_id,
+                            exclude_kin_id=thrall.kin_id,
+                        )
+                        if partner_kin is not None:
+                            self._clear_partner_link(partner_kin)
+                            thrall.active_partner_id = partner_kin.thrall_id
+                            thrall.active_partner_name = partner_kin.thrall_name
+                            partner_kin.active_pose = f"Partner: {scene.name} ({thrall.thrall_name})"
+                            partner_kin.active_partner_id = thrall.thrall_id
+                            partner_kin.active_partner_name = thrall.thrall_name
+                            partner_name = partner_kin.thrall_name
+                            partner_scene_note_for_kin = (partner_kin.thrall_id, scene.name)
+
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="PLAY_PARTNER_POSE",
+                                thrall_id=thrall.thrall_id,
+                                payload={
+                                    "partner_name": partner_name,
+                                    "thrall_montage": thrall_montage,
+                                    "partner_montage": partner_montage,
+                                    "label": scene.name,
+                                },
+                            )
+                        )
+                    else:
+                        logger.warning(
+                            "Unknown DD partner scene %r requested by %s; ignoring.",
+                            scene_q,
+                            thrall.thrall_name,
+                        )
+
+            if action.equip_on_partner:
+                item_q, target_partner = self._parse_equip_on_arg(
+                    action.equip_on_partner,
+                    thrall.last_chat_player_name,
+                )
+                if item_q:
+                    if target_partner.strip().lower() in ("self", "me", "myself", thrall.thrall_name.strip().lower()):
+                        target_partner = "SELF"
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="PLAY_POSE",
+                            thrall_id=thrall.thrall_id,
+                            payload={
+                                "layer": "EQUIP_ON",
+                                "montage": item_q,
+                                "label": target_partner,
+                            },
+                        )
+                    )
+
         if action.chat_text:
             outbox_cmds.append(
                 OutboxCommand(
@@ -944,8 +1349,24 @@ class WorldEngine:
         emitted = await self.ipc_bridge.emit_for_thrall(thrall, outbox_cmds)
 
         # Always route Kin-to-Kin proximity chat in Python (even when 0 players are online)
+        forwarded_ids: list[str] = []
         if action.chat_text:
-            self.route_kin_chat(thrall, action.chat_text)
+            forwarded_ids = self.route_kin_chat(
+                thrall,
+                action.chat_text,
+                partner_scene_note=partner_scene_note_for_kin,
+            )
+
+        # If Kin A initiated a partner scene with Kin B silently (or outside chat routing),
+        # still notify Kin B so they are aware of the active 2-actor scene!
+        if (
+            partner_scene_note_for_kin is not None
+            and partner_scene_note_for_kin[0] not in forwarded_ids
+        ):
+            p_id, scene_lbl = partner_scene_note_for_kin
+            partner_kin = self.registry.get(p_id)
+            if partner_kin is not None and partner_kin.is_online:
+                self._notify_kin_partner_scene(thrall, partner_kin, scene_lbl)
 
         return emitted
 
@@ -992,7 +1413,100 @@ class WorldEngine:
                 dirty = True
         return dirty
 
-    def route_kin_chat(self, speaker: ThrallRecord, chat_text: str) -> list[str]:
+    def _notify_kin_partner_equip(
+        self,
+        initiator: ThrallRecord,
+        partner: ThrallRecord,
+        item_name: str,
+    ) -> bool:
+        """Inform *partner* Kin that *initiator* equipped an item/restraint on them (anti-loop gated)."""
+        now = self._clock()
+        cooldown_until = max(
+            initiator.conversation_cooldown_until.get(partner.thrall_id, 0.0),
+            partner.conversation_cooldown_until.get(initiator.thrall_id, 0.0),
+        )
+        if cooldown_until > 0.0 and now >= cooldown_until:
+            self._reset_pair_state(initiator, partner)
+            cooldown_until = 0.0
+
+        current_turns = max(
+            initiator.conversation_turns.get(partner.thrall_id, 0),
+            partner.conversation_turns.get(initiator.thrall_id, 0),
+        )
+        if current_turns >= self.config.kin_chat_max_turns:
+            return False
+
+        next_turns = current_turns + 1
+        initiator.conversation_turns[partner.thrall_id] = next_turns
+        partner.conversation_turns[initiator.thrall_id] = next_turns
+        self.registry.save()
+
+        prompt = (
+            f'[World Action]: {initiator.thrall_name} took "{item_name}" from their inventory '
+            "and fastened/equipped it onto you! React in character."
+        )
+        self.enqueue_prompt(partner.thrall_id, prompt, source="kin_partner_equip")
+        logger.info(
+            "Notified partner Kin %s <- %s of equipped item %r (turn=%d/%d)",
+            partner.thrall_name,
+            initiator.thrall_name,
+            item_name,
+            next_turns,
+            self.config.kin_chat_max_turns,
+        )
+        return True
+
+    def _notify_kin_partner_scene(
+        self,
+        initiator: ThrallRecord,
+        partner: ThrallRecord,
+        scene_label: str,
+    ) -> bool:
+        """Inform *partner* Kin that *initiator* pulled them into a 2-actor scene (anti-loop gated)."""
+        now = self._clock()
+        cooldown_until = max(
+            initiator.conversation_cooldown_until.get(partner.thrall_id, 0.0),
+            partner.conversation_cooldown_until.get(initiator.thrall_id, 0.0),
+        )
+        if cooldown_until > 0.0 and now >= cooldown_until:
+            self._reset_pair_state(initiator, partner)
+            cooldown_until = 0.0
+
+        current_turns = max(
+            initiator.conversation_turns.get(partner.thrall_id, 0),
+            partner.conversation_turns.get(initiator.thrall_id, 0),
+        )
+        if current_turns >= self.config.kin_chat_max_turns:
+            return False
+
+        next_turns = current_turns + 1
+        initiator.conversation_turns[partner.thrall_id] = next_turns
+        partner.conversation_turns[initiator.thrall_id] = next_turns
+        self.registry.save()
+
+        prompt = (
+            f'[World Action]: {initiator.thrall_name} moved close and started a 2-actor pose/scene '
+            f'with you: "{scene_label}". You are now in this pose together (you can react in character, '
+            "change your [FACE: ...], switch poses, or use [POSE: Stop] to end it)."
+        )
+        self.enqueue_prompt(partner.thrall_id, prompt, source="kin_partner_pose")
+        logger.info(
+            "Notified partner Kin %s <- %s of 2-actor scene %r (turn=%d/%d)",
+            partner.thrall_name,
+            initiator.thrall_name,
+            scene_label,
+            next_turns,
+            self.config.kin_chat_max_turns,
+        )
+        return True
+
+    def route_kin_chat(
+        self,
+        speaker: ThrallRecord,
+        chat_text: str,
+        *,
+        partner_scene_note: tuple[str, str] | None = None,
+    ) -> list[str]:
         """Forward ``chat_text`` to all registered Kins within 3000 UE units with anti-loop caps.
 
         Returns the list of recipient ``thrall_id``s that received the forwarded prompt.
@@ -1056,7 +1570,13 @@ class WorldEngine:
             listener.conversation_turns[speaker.thrall_id] = next_turns
             dirty = True
 
-            prompt = f"[Nearby companion {speaker.thrall_name} says]: {chat_text}"
+            if partner_scene_note is not None and partner_scene_note[0] == listener.thrall_id:
+                prompt = (
+                    f'[Nearby companion {speaker.thrall_name} moves close, starts a 2-actor scene '
+                    f'"{partner_scene_note[1]}" with you, and says]: {chat_text}'
+                )
+            else:
+                prompt = f"[Nearby companion {speaker.thrall_name} says]: {chat_text}"
             self.enqueue_prompt(listener.thrall_id, prompt, source="kin_chat")
             forwarded_to.append(listener.thrall_id)
             logger.info(

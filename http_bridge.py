@@ -85,6 +85,29 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
     if ctype == "PLAY_EMOTE":
         return "|".join(["PLAY_EMOTE", tid, _clean_field(p.get("emote", ""))])
 
+    if ctype == "PLAY_POSE":
+        return "|".join(
+            [
+                "PLAY_POSE",
+                tid,
+                _clean_field(p.get("layer", "POSE")),
+                _clean_field(p.get("montage", "")),
+                _clean_field(p.get("label", "")),
+            ]
+        )
+
+    if ctype == "PLAY_PARTNER_POSE":
+        return "|".join(
+            [
+                "PLAY_PARTNER_POSE",
+                tid,
+                _clean_field(p.get("partner_name", "NEAREST")),
+                _clean_field(p.get("thrall_montage", "")),
+                _clean_field(p.get("partner_montage", "")),
+                _clean_field(p.get("label", "")),
+            ]
+        )
+
     if ctype == "SPAWN_OR_TELEPORT":
         pos = p.get("pos") or {}
         tpos = p.get("target_pos")
@@ -272,7 +295,11 @@ class LocalHTTPBridge:
     ) -> None:
         if method == "GET" and path == "/health":
             payload = json.dumps(
-                {"status": "ok", "registered_kins": len(self.engine.registry)}
+                {
+                    "status": "ok",
+                    "registered_kins": len(self.engine.registry),
+                    "active_addons": sorted(self.engine.active_addons),
+                }
             )
             await self._send_response(writer, 200, "OK", "application/json", payload)
             return

@@ -2,7 +2,8 @@
 
 **Kinthrall** is the companion Python 3.11+ middleware for the **[ConanKindroidBridge](https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294)** mod for **Conan Exiles Enhanced (UE 5.8.2)**. It links in-game thralls to [Kindroid](https://kindroid.ai/) AI companions for live 2-way local chat, autonomous actions, Living Settlements furniture use, emotes, and persistent world awareness.
 
-- **Steam Workshop Mod:** https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294 (Workshop ID: `3853517294`)
+- **Steam Workshop Mod (Core):** https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294 (Workshop ID: `3853517294`)
+- **Optional Devious Desires Addon:** https://steamcommunity.com/sharedfiles/filedetails/?id=3856342142 (Workshop ID: `3856342142`) — only install on servers/clients running **Devious Desires Enhanced** (`3731681816`)
 
 > **Who needs this?**
 > - **Players joining a Dedicated Server** only need the mod from [Steam Workshop (`3853517294`)](https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294). They do **not** need Python or this bridge.
@@ -19,6 +20,7 @@
 - **Live 2-Way Local Chat (Vanilla & Tot! Chat 2 Enhanced):** Nearby linked thralls hear Local Chat, respond in character under their real in-game names (updating live on rename), and can converse with each other autonomously. Automatically detects and integrates with **Tot! Chat 2 (Enhanced)** via its official `Tot_I_ChatChannelObserver` / `MainLocal` API when installed, with zero hard dependency for vanilla servers.
 - **Autonomous Thrall Movement & Actions:** Kin-thralls read their live inventory, equip weapons from their backpack, follow/guard/scout, switch combat engagement stances, and walk autonomously using Conan's native NavMesh/AI movement (supporting local moves like `[MOVE: WANDER]`, `[MOVE: NORTH 15m]`, Exiled Lands landmarks, and `X, Y, Z` coordinates). They can use Beds, chairs and Furniture via the Living Settlements enhancement.
 - **24/7 World Awareness:** Supports idle heartbeats and off-grid travel simulation across named Exiled Lands locations (`locations.json`).
+- **Optional Devious Desires Addon ([`Kinthrall_DeviousDesires` — Workshop `3856342142`](https://steamcommunity.com/sharedfiles/filedetails/?id=3856342142)):** Install this separate addon mod ONLY on servers/clients running **Devious Desires Enhanced** (`3731681816`), placed **after** both `Devious_Desires` and `ConanKindroidBridge` in your load order. It auto-registers with `ConanKindroidBridge` (zero extra `ModHttp.ini` setup, zero base-game overrides) and unlocks all 826 official Devious Desires animations: solo poses (`[POSE]`), layered arm poses (`[ARMS]`), layered eye/mouth expressions (`[FACE]`), synced 2-actor partner & carry scenes (`[PARTNER_POSE]` for Kin+Player and Kin+Kin with automatic break-out cleanup and live in-world feedback), and equipping collars/restraints from a thrall's inventory onto a partner (`[EQUIP_ON]`).
 - **Localhost-Only Security:** Listens strictly on `http://127.0.0.1:8765`—no external firewall ports required.
 
 ---
@@ -48,7 +50,8 @@ KINDROID_API_KEY=kn_your_key_here
 ### 2. Install the Mod & Whitelist Localhost HTTP
 
 1. **Steam Workshop (Recommended):** Subscribe to **[Kindroid Bridge for Conan Exiles Enhanced (`3853517294`)](https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294)** — or add `3853517294` to your Dedicated Server Launcher Mod List.
-   *(Manual alternative: copy `mod/ConanKindroidBridge.pak` from this repo into `<DedicatedServer>\ConanSandbox\Mods\ConanKindroidBridge.pak` and add it to `modlist.txt`.)*
+   *(Optional Devious Desires Addon: if your server runs Devious Desires Enhanced `3731681816`, also add **[Kinthrall - Devious Desires Addon (`3856342142`)](https://steamcommunity.com/sharedfiles/filedetails/?id=3856342142)** after both `3731681816` and `3853517294`.)*
+   *(Manual alternative: copy `mod/ConanKindroidBridge.pak` — and optionally `mod/Kinthrall_DeviousDesires.pak` — from this repo into `<DedicatedServer>\ConanSandbox\Mods\` and add them to `modlist.txt`.)*
 2. Copy **`ModHttp.ini`** from this repo into:
    ```text
    <DedicatedServer>\ConanSandbox\Saved\Config\WindowsServer\ModHttp.ini

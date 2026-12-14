@@ -92,6 +92,10 @@ class ThrallRecord(BaseModel):
     equipped_weapon: str = "Fists"
     inventory: list[str] = Field(default_factory=list)
     nearby_objects: list[str] = Field(default_factory=list)
+    active_pose: str = ""
+    active_partner_id: str = ""
+    active_partner_name: str = ""
+    last_chat_player_name: str = ""
     combat_target: str = CombatTargetPolicy.HOSTILE.value
     nearby_players_count: int = 0
     conversation_turns: dict[str, int] = Field(default_factory=dict)
@@ -115,6 +119,11 @@ class ActionCommand(BaseModel):
     combat_target: str | None = None
     use_object: str | None = None
     emote: str | None = None
+    pose: str | None = None
+    arm_pose: str | None = None
+    face_expression: str | None = None
+    partner_pose: str | None = None
+    equip_on_partner: str | None = None
     raw_response: str = ""
 
 
@@ -128,6 +137,8 @@ InboxEventType = Literal[
     "CLIENT_KINDROID_REPLY",
     "PLAYER_CLIENT_ONLINE",
     "PLAYER_CLIENT_OFFLINE",
+    "ADDON_REGISTER",
+    "POSE_EVENT",
 ]
 
 
@@ -149,6 +160,8 @@ OutboxCommandType = Literal[
     "SET_TARGET",
     "USE_OBJECT",
     "PLAY_EMOTE",
+    "PLAY_POSE",
+    "PLAY_PARTNER_POSE",
     "CLIENT_KINDROID_REQUEST",
 ]
 

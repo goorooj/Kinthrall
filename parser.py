@@ -7,6 +7,7 @@ import random
 import re
 from typing import Iterable
 
+from dd_poses import build_dd_prompt_section
 from models import ActionCommand, CombatTargetPolicy, Position, ThrallMode, ThrallRecord
 
 # Matches any [TAG: value] block, supporting quoted strings (with escaped quotes)
@@ -185,6 +186,7 @@ def build_system_prompt(
     nearby_kins: Iterable[str] = (),
     known_locations: Iterable[str] = (),
     time_of_day: str = "Day",
+    dd_addon_active: bool = False,
 ) -> str:
     """Build the full message sent to Kindroid with concise in-world system context."""
     nearby_list = list(nearby_kins)
@@ -198,11 +200,18 @@ def build_system_prompt(
     )
     players_note = (
         f"{thrall.nearby_players_count} nearby"
+        + (f" (last spoke: {thrall.last_chat_player_name})" if thrall.last_chat_player_name else "")
         if thrall.nearby_players_count > 0
         else "None nearby"
     )
     inv_str = ", ".join(thrall.inventory) if thrall.inventory else "Empty"
     objects_str = ", ".join(thrall.nearby_objects) if thrall.nearby_objects else "None detected"
+    pose_clause = f" | ActivePose={thrall.active_pose}" if (dd_addon_active and thrall.active_pose) else ""
+    dd_tags = (
+        build_dd_prompt_section(context_hint=f"{event_prompt} {inv_str} {objects_str}")
+        if dd_addon_active
+        else ""
+    )
 
     system_block = (
         "[SYSTEM CONTEXT — CONAN EXILES EXILED LANDS]\n"
@@ -211,7 +220,7 @@ def build_system_prompt(
         f"State: Mode={thrall.mode.value} | Location={location_label} {thrall.current_pos.format_short()} "
         f"| Travel={travel_status} | Weapon={thrall.equipped_weapon} "
         f"| Inventory={inv_str} "
-        f"| NearbyObjects={objects_str} "
+        f"| NearbyObjects={objects_str}{pose_clause} "
         f"| CombatStance={thrall.combat_target} | Time={time_of_day} "
         f"| NearbyPlayers={players_note} | NearbyCompanions={nearby_str}\n"
         f"Known Landmarks: {loc_sample}\n"
@@ -221,6 +230,7 @@ def build_system_prompt(
         "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST/NE/NW/SE/SW 15m] or [MOVE: LocationName] (1m = 100 UE units; prefer direction+meters; never combine [MOVE] with [MODE: FOLLOW])\n"
         "  [USE: ObjectName] (walk to and use an object from NearbyObjects, e.g. [USE: Bed], [USE: Chair], or [USE: Stop] to stop using)\n"
         "  [EMOTE: EmoteName] (standalone, works anywhere: Sit, Sleep, Eat, Drink, Dance, Cheer, Wave, Bow, Salute, Kneel, Laugh, Clap, Sulk, Lean, Pray, Kiss, Lounge, Yawn, HandsOnHips, Stop)\n"
+        f"{dd_tags}"
         "  [EQUIP: WeaponTypeOrName]\n"
         "  [TARGET: Hostile | Passive | Clear]\n"
         "Only include tags when you want to speak or take that action.\n"
@@ -279,6 +289,11 @@ def parse_action_response(
     combat_target: str | None = None
     use_object: str | None = None
     emote: str | None = None
+    pose: str | None = None
+    arm_pose: str | None = None
+    face_expression: str | None = None
+    partner_pose: str | None = None
+    equip_on_partner: str | None = None
 
     for match in _TAG_BLOCK_RE.finditer(raw_text):
         tag = match.group("tag").strip().upper()
@@ -305,6 +320,16 @@ def parse_action_response(
             use_object = value
         elif tag == "EMOTE":
             emote = value
+        elif tag in ("POSE", "DD_POSE"):
+            pose = value
+        elif tag in ("ARMS", "ARM_POSE", "ARM"):
+            arm_pose = value
+        elif tag in ("FACE", "EXPRESSION", "FACIAL"):
+            face_expression = value
+        elif tag in ("PARTNER_POSE", "PARTNER", "SCENE", "PARTNER_SCENE"):
+            partner_pose = value
+        elif tag in ("EQUIP_ON", "EQUIP_PARTNER", "PUT_ON", "RESTRAIN"):
+            equip_on_partner = value
 
     # Strip every [TAG: ...] block cleanly from spoken prose
     stripped_prose = _TAG_BLOCK_RE.sub("", raw_text)
@@ -326,5 +351,10 @@ def parse_action_response(
         combat_target=combat_target,
         use_object=use_object,
         emote=emote,
+        pose=pose,
+        arm_pose=arm_pose,
+        face_expression=face_expression,
+        partner_pose=partner_pose,
+        equip_on_partner=equip_on_partner,
         raw_response=raw_text,
     )

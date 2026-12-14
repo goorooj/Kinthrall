@@ -915,12 +915,286 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
             await kindroid.aclose()
 
 
+async def test_devious_desires_addon() -> None:
+    """Verify optional Kinthrall_DeviousDesires addon gating, all pose layers, and 2-actor scenes."""
+    from http_bridge import format_command_as_line
+    from parser import build_system_prompt
+
+    with tempfile.TemporaryDirectory(prefix="conan_kin_dd_") as tmp:
+        tmp_dir = Path(tmp)
+        cfg = BridgeConfig(
+            kindroid_api_key="kn_test_key",
+            ipc_dir=tmp_dir,
+            registry_path=tmp_dir / "kin_registry.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            kin_api_cooldown_sec=0.0,
+        )
+        registry = KinRegistry(cfg.registry_path)
+        locations = LocationDirectory(cfg.locations_path)
+        ipc = IPCBridge(cfg.ipc_dir)
+
+        sent_prompts: list[str] = []
+        reply_queue: list[str] = [
+            '[CHAT: "Watch me dance!"] [POSE: Belly Dance] [ARMS: Hands On Hips] [FACE: Lustful]',
+            '[CHAT: "Come here, darling."] [PARTNER_POSE: Cowgirl | Conan] [FACE: Ahegao]',
+            '[CHAT: "Let me carry you!"] [PARTNER_POSE: Bridal Carry | Conan | swap]',
+            '[CHAT: "Hold me close."] [PARTNER_POSE: Romantic Kiss]',
+            '[CHAT: "On my knees for you."] [POSE: Ready To Please] [POSE: Stop]',
+        ]
+
+        def mock_reply(_kin_id: str, msg: str, _n: int) -> str:
+            sent_prompts.append(msg)
+            return reply_queue.pop(0) if reply_queue else '[CHAT: "Ready."]'
+
+        kindroid = MockKindroidClient(mock_reply)
+        engine = WorldEngine(cfg, registry, locations, kindroid, ipc)
+        try:
+            assert engine.dd_catalog.is_loaded
+            assert not engine.dd_addon_active
+
+            # Register a thrall BEFORE DD addon registers
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="Thrall_DD_1",
+                    payload={
+                        "thrall_name": "Nadia",
+                        "kin_id": "kin_nadia_01",
+                        "owner_steam_id": "player_dd",
+                        "mode": "GUARD",
+                        "current_pos": {"x": 100.0, "y": 200.0, "z": 50.0},
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+
+            # Without ADDON_REGISTER, DD tags MUST NOT be in prompt and pose tags MUST NOT emit
+            thrall = registry.get("Thrall_DD_1")
+            assert thrall is not None
+            prompt_no_dd = build_system_prompt(thrall, "Hi", location_label="Base", dd_addon_active=engine.dd_addon_active)
+            assert "[POSE:" not in prompt_no_dd
+            assert "[PARTNER_POSE:" not in prompt_no_dd
+            cmds_ignored = await engine.apply_action_command(
+                thrall,
+                parse_action_response('[CHAT: "Hi"] [POSE: Belly Dance] [PARTNER_POSE: Hug | Conan]'),
+            )
+            assert all(c.command_type not in ("PLAY_POSE", "PLAY_PARTNER_POSE") for c in cmds_ignored)
+            await ipc.drain_outbox()
+
+            # Now simulate Kinthrall_DeviousDesires addon registering via ConanKindroidBridge
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="ADDON_REGISTER",
+                    payload={"addon_id": "devious_desires", "version": "1.0.0"},
+                )
+            )
+            assert engine.dd_addon_active
+
+            # 1. Solo pose + arm pose + layered face (eyes + mouth)
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"player_name": "Conan", "message": "Dance for me"},
+                )
+            )
+            await engine.drain_prompts()
+            assert "[POSE:" in sent_prompts[-1]
+            assert "[PARTNER_POSE:" in sent_prompts[-1]
+            assert len(sent_prompts[-1]) < 3950
+            out1 = await ipc.drain_outbox()
+            pose_cmds = [c for c in out1 if c.command_type == "PLAY_POSE"]
+            layers = {c.payload["layer"] for c in pose_cmds}
+            assert {"POSE", "ARMS", "EYES", "MOUTH"}.issubset(layers), f"Unexpected layers: {layers}"
+            for pc in pose_cmds:
+                assert pc.payload["montage"].startswith("/Game/Mods/Devious_Desires/Anims/")
+                line = format_command_as_line(pc)
+                assert line.startswith(f"PLAY_POSE|Thrall_DD_1|{pc.payload['layer']}|/Game/Mods/Devious_Desires/Anims/")
+
+            # 2. Explicit 2-actor partner scene (Cowgirl | Conan) + Ahegao face
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"player_name": "Conan", "message": "Come over here"},
+                )
+            )
+            await engine.drain_prompts()
+            out2 = await ipc.drain_outbox()
+            p_cmds = [c for c in out2 if c.command_type == "PLAY_PARTNER_POSE"]
+            assert len(p_cmds) == 1
+            pc2 = p_cmds[0]
+            assert pc2.payload["partner_name"] == "Conan"
+            assert "_B_" in pc2.payload["thrall_montage"] or pc2.payload["thrall_montage"].endswith("_B_M") or "_B." in pc2.payload["thrall_montage"]
+            assert "_A_" in pc2.payload["partner_montage"] or pc2.payload["partner_montage"].endswith("_A_M") or "_A." in pc2.payload["partner_montage"]
+            line2 = format_command_as_line(pc2)
+            assert line2.startswith("PLAY_PARTNER_POSE|Thrall_DD_1|Conan|/Game/Mods/Devious_Desires/Anims/")
+
+            # 3. Swapped roles 2-actor scene (Bridal Carry | Conan | swap) -> Thrall gets _A_, Partner gets _B_
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"player_name": "Conan", "message": "Pick me up!"},
+                )
+            )
+            await engine.drain_prompts()
+            out3 = await ipc.drain_outbox()
+            pc3 = [c for c in out3 if c.command_type == "PLAY_PARTNER_POSE"][0]
+            assert "_A_" in pc3.payload["thrall_montage"]
+            assert "_B_" in pc3.payload["partner_montage"]
+
+            # 4. Partner scene without explicit partner -> defaults to last_chat_player_name ("Conan")
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"player_name": "Conan", "message": "Kiss me"},
+                )
+            )
+            await engine.drain_prompts()
+            out4 = await ipc.drain_outbox()
+            pc4 = [c for c in out4 if c.command_type == "PLAY_PARTNER_POSE"][0]
+            assert pc4.payload["partner_name"] == "Conan"
+
+            # 5. Stop pose clears active_pose and emits STOP
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"player_name": "Conan", "message": "Stand up"},
+                )
+            )
+            await engine.drain_prompts()
+            out5 = await ipc.drain_outbox()
+            stop_cmds = [c for c in out5 if c.command_type == "PLAY_POSE" and c.payload["layer"] == "STOP"]
+            assert len(stop_cmds) == 1
+            assert registry.get("Thrall_DD_1").active_pose == ""
+
+            # 6. Kin-to-Kin 2-actor partner scene + feedback to partner Kin + POSE_EVENT PARTNER_LEFT
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="Thrall_DD_2",
+                    payload={
+                        "thrall_name": "Lydia",
+                        "kin_id": "kin_lydia_02",
+                        "owner_steam_id": "player_dd",
+                        "mode": "GUARD",
+                        "current_pos": {"x": 250.0, "y": 200.0, "z": 50.0},
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            reply_queue.extend(
+                [
+                    '[CHAT: "Come cuddle with me, Lydia."] [PARTNER_POSE: Cuddle | Lydia]',
+                    '[CHAT: "Mmm, that feels nice."] [FACE: Happy]',
+                    '[CHAT: "Oh, you left already?"]',
+                ]
+            )
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"player_name": "Conan", "message": "Cuddle with Lydia"},
+                )
+            )
+            await engine.drain_prompts(max_cycles=10)
+            # Lydia must have received a prompt mentioning the 2-actor Cuddle scene with Nadia
+            assert any('2-actor scene "Cuddle 1" with you' in p for p in sent_prompts), (
+                f"Expected Kin-to-Kin partner scene prompt for Lydia, got: {sent_prompts[-3:]}"
+            )
+            nadia = registry.get("Thrall_DD_1")
+            lydia = registry.get("Thrall_DD_2")
+            assert nadia is not None and lydia is not None
+            assert nadia.active_partner_id == "Thrall_DD_2"
+            assert lydia.active_partner_id == "Thrall_DD_1"
+            assert "Cuddle" in lydia.active_pose
+
+            # Simulate UE5 POSE_EVENT: PARTNER_LEFT -> clears both Kins and gives Nadia feedback prompt
+            await ipc.drain_outbox()
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="POSE_EVENT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"status": "PARTNER_LEFT", "label": "Cuddle", "partner_name": "Lydia"},
+                )
+            )
+            assert nadia.active_pose == ""
+            assert lydia.active_pose == ""
+            await engine.drain_prompts(max_cycles=5)
+            assert any("Lydia stepped away" in p for p in sent_prompts)
+
+            # 7. [EQUIP_ON: Metal Collar | Lydia] -> emits PLAY_POSE|EQUIP_ON + EQUIP_ON_OK notifies Lydia
+            await ipc.drain_outbox()
+            reply_queue.extend(
+                [
+                    '[CHAT: "Hold still, Lydia, let me fasten this collar on you."] [EQUIP_ON: Metal Collar | Lydia]',
+                    '[CHAT: "Ooh, it clicked shut around my neck!"]',
+                ]
+            )
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"player_name": "Conan", "message": "Put the collar on Lydia"},
+                )
+            )
+            await engine.drain_prompts(max_cycles=3)
+            out_eq = await ipc.drain_outbox()
+            eq_cmds = [c for c in out_eq if c.command_type == "PLAY_POSE" and c.payload.get("layer") == "EQUIP_ON"]
+            assert len(eq_cmds) == 1
+            assert format_command_as_line(eq_cmds[0]) == "PLAY_POSE|Thrall_DD_1|EQUIP_ON|Metal Collar|Lydia"
+
+            # Simulate UE5 confirming EQUIP_ON_OK -> Lydia receives World Action notification
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="POSE_EVENT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"status": "EQUIP_ON_OK", "label": "Metal Collar", "partner_name": "Lydia"},
+                )
+            )
+            await engine.drain_prompts(max_cycles=3)
+            assert any('took "Metal Collar" from their inventory' in p for p in sent_prompts)
+            # Context-aware prompt suggestions should have triggered on "collar"
+            assert any("Submission/BDSM poses:" in p for p in sent_prompts)
+
+            # 8. Accurate official DD names & natural-language description matching
+            cat = engine.dd_catalog
+            assert cat.resolve_solo_pose("pray").name == "Religion - Praying On Knees"
+            assert cat.resolve_solo_pose("sleep").name == "Sleep - On Back (Female)"
+            assert cat.resolve_solo_pose("arms crossed").name == "Idle - Cross Arms (Female)"
+            lute = cat.resolve_solo_pose("playing a lute")
+            assert lute is not None and lute.name == "Play Lute" and "/AnimObj/" in lute.asset_path
+            table_desc = cat.resolve_solo_pose("kneeling on all fours with flat back like a human table")
+            assert table_desc is not None and table_desc.name == "Pose - Table"
+            sed_desc = cat.resolve_solo_pose("lying gracefully on side propped on elbow")
+            assert sed_desc is not None and sed_desc.name == "Lie On Ground - Seductive"
+            chair_back = cat.resolve_solo_pose("straddling chair backwards")
+            assert chair_back is not None and chair_back.name == "Sit On Chair - Chill Backward"
+            chair_tied = cat.resolve_solo_pose("bound tightly to a chair")
+            assert chair_tied is not None and chair_tied.name == "Sit On Chair - Tied"
+            lap_p = cat.resolve_partner_scene("resting head in lap")
+            assert lap_p is not None and lap_p.name == "Sitting - Lie Head On Lap"
+            mating_p = cat.resolve_partner_scene("mating press")
+            assert mating_p is not None and mating_p.name == "Missionary - Mating Press"
+            smile_f = cat.resolve_face("smile")
+            assert any(fm.layer == "MOUTH" and fm.name == "Happy Smile" for fm in smile_f)
+            assert cat.resolve_solo_pose("xyzzy_nonexistent_pose_999") is None
+
+            logger.info("PASS: Optional Devious Desires addon gating, official names, semantic description matching, solo/arm/face layers, Kin-to-Kin partner scenes, EQUIP_ON restraints, and POSE_EVENT feedback verified.")
+        finally:
+            await kindroid.aclose()
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     await test_kindroid_http_client_retries_and_cooldown()
     await test_full_world_simulation()
     await test_localhost_http_bridge()
     await test_dedup_relative_move_and_client_local_mode()
+    await test_devious_desires_addon()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 
