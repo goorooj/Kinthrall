@@ -4,12 +4,14 @@ Exposes zero-dependency HTTP/1.1 endpoints bound strictly to 127.0.0.1 so the
 UE5 Conan Exiles Enhanced dedicated server mod can communicate with Python
 natively via its built-in ``Start Http Request`` node:
 
-* ``GET  /health``       -> Service liveness & registered Kin count
-* ``GET  /outbox``       -> Drains queued commands as JSON ``{"commands": [...]}``
-* ``GET  /outbox/lines`` -> Drains queued commands as pipe-delimited plain-text lines
-                            (zero JSON parser needed in UE5 Blueprints!)
-* ``POST /inbox``        -> Accepts InboxEvent JSON (single object, list, or
-                            ``{"events": [...]}``) and routes directly to WorldEngine
+* ``GET  /health``          -> Service liveness & registered Kin count
+* ``GET  /bootstrap``       -> Saved Kins JSON for UE5 post-restart auto-rebind
+* ``GET  /bootstrap/lines`` -> Saved Kins as pipe-delimited lines (zero JSON parser in UE5)
+* ``GET  /outbox``          -> Drains queued commands as JSON ``{"commands": [...]}``
+* ``GET  /outbox/lines``    -> Drains queued commands as pipe-delimited plain-text lines
+                               (zero JSON parser needed in UE5 Blueprints!)
+* ``POST /inbox``           -> Accepts InboxEvent JSON (single object, list, or
+                               ``{"events": [...]}``) and routes directly to WorldEngine
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import ValidationError
 
 from ipc_bridge import IPCBridge
-from models import InboxEvent, OutboxCommand
+from models import InboxEvent, OutboxCommand, ThrallRecord
 from world_engine import WorldEngine
 
 logger = logging.getLogger("conan_kindroid_bridge.http_bridge")
@@ -122,6 +124,29 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
     return f"{ctype}|{tid}"
 
 
+def format_bootstrap_line(thrall: ThrallRecord) -> str:
+    """Serialize a saved ``ThrallRecord`` into a pipe-delimited line for UE5 post-restart auto-rebind.
+
+    API keys are NEVER included (they remain strictly server-side or on the owner's PC).
+    Format:
+        kin_id|thrall_name|owner_steam_id|key_mode|mode|x|y|z|equipped_weapon|combat_target
+    """
+    return "|".join(
+        [
+            _clean_field(thrall.kin_id),
+            _clean_field(thrall.thrall_name),
+            _clean_field(thrall.owner_steam_id),
+            _clean_field(thrall.key_mode.value),
+            _clean_field(thrall.mode.value),
+            f"{thrall.current_pos.x:.2f}",
+            f"{thrall.current_pos.y:.2f}",
+            f"{thrall.current_pos.z:.2f}",
+            _clean_field(thrall.equipped_weapon),
+            _clean_field(thrall.combat_target),
+        ]
+    )
+
+
 class LocalHTTPBridge:
     """Asyncio localhost HTTP/1.1 server bridging UE5 ``Start Http Request`` to ``WorldEngine``."""
 
@@ -157,7 +182,7 @@ class LocalHTTPBridge:
         )
         logger.info(
             "Localhost HTTP bridge listening on http://%s:%d "
-            "(GET /outbox, GET /outbox/lines, POST /inbox, GET /health)",
+            "(GET /outbox, GET /outbox/lines, GET /bootstrap/lines, POST /inbox, GET /health)",
             self.host,
             self.bound_port,
         )
@@ -250,6 +275,47 @@ class LocalHTTPBridge:
                 {"status": "ok", "registered_kins": len(self.engine.registry)}
             )
             await self._send_response(writer, 200, "OK", "application/json", payload)
+            return
+
+        if method == "GET" and path == "/bootstrap":
+            kins = self.engine.registry.all()
+            fmt = (query.get("format", ["json"])[0]).lower()
+            if fmt == "lines":
+                lines = "~~".join(format_bootstrap_line(k) for k in kins)
+                await self._send_response(
+                    writer, 200, "OK", "text/plain; charset=utf-8", lines
+                )
+                return
+            payload = json.dumps(
+                {
+                    "kins": [
+                        {
+                            "thrall_id": k.thrall_id,
+                            "kin_id": k.kin_id,
+                            "thrall_name": k.thrall_name,
+                            "owner_steam_id": k.owner_steam_id,
+                            "key_mode": k.key_mode.value,
+                            "mode": k.mode.value,
+                            "current_pos": k.current_pos.model_dump(),
+                            "equipped_weapon": k.equipped_weapon,
+                            "combat_target": k.combat_target,
+                        }
+                        for k in kins
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            await self._send_response(
+                writer, 200, "OK", "application/json; charset=utf-8", payload
+            )
+            return
+
+        if method == "GET" and path == "/bootstrap/lines":
+            kins = self.engine.registry.all()
+            lines = "~~".join(format_bootstrap_line(k) for k in kins)
+            await self._send_response(
+                writer, 200, "OK", "text/plain; charset=utf-8", lines
+            )
             return
 
         if method == "GET" and path == "/outbox":

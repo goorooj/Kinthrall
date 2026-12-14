@@ -162,3 +162,25 @@ class KeyVault:
         if thrall and thrall in self._by_thrall:
             return self._by_thrall[thrall]
         return default
+
+    def migrate_thrall_key(
+        self,
+        old_thrall_id: str,
+        new_thrall_id: str,
+        *,
+        persist: bool = True,
+    ) -> bool:
+        """Move a thrall-scoped API key after a server restart changes the actor ID."""
+        old_id = old_thrall_id.strip()
+        new_id = new_thrall_id.strip()
+        if not old_id or not new_id or old_id == new_id:
+            return False
+        if old_id not in self._by_thrall:
+            return False
+        key = self._by_thrall.pop(old_id)
+        if new_id not in self._by_thrall:
+            self._by_thrall[new_id] = key
+        if persist:
+            self.save()
+        logger.info("Migrated thrall-scoped API key %r -> %r", old_id, new_id)
+        return True

@@ -532,7 +532,55 @@ async def test_localhost_http_bridge() -> None:
                 assert r_empty.status_code == 200
                 assert r_empty.json() == {"commands": []}
 
-            logger.info("PASS: Localhost HTTP bridge (/health, /inbox, /outbox/lines, /outbox) verified.")
+                # Verify GET /bootstrap & GET /bootstrap/lines for post-restart auto-rebind
+                r_boot_json = await client.get(f"{base_url}/bootstrap")
+                assert r_boot_json.status_code == 200
+                boot_kins = r_boot_json.json()["kins"]
+                assert len(boot_kins) == 1
+                assert boot_kins[0]["kin_id"] == "kin_lianeele_01"
+                assert boot_kins[0]["thrall_name"] == "Lianeele"
+                assert "api_key" not in boot_kins[0]
+
+                r_boot_lines = await client.get(f"{base_url}/bootstrap/lines")
+                assert r_boot_lines.status_code == 200
+                boot_parts = r_boot_lines.text.split("|")
+                assert len(boot_parts) == 10
+                assert boot_parts[0] == "kin_lianeele_01"
+                assert boot_parts[1] == "Lianeele"
+                assert boot_parts[2] == "76561198000000001"
+                assert boot_parts[3] == "SERVER_24_7"
+                assert boot_parts[4] == "GUARD"
+                assert boot_parts[8] == "Steel Sword"
+
+                # Simulate Conan server restart: same Kin auto-rebinds under a brand-new actor ID
+                r_rebind = await client.post(
+                    f"{base_url}/inbox",
+                    json={
+                        "event_type": "KIN_REGISTER",
+                        "thrall_id": "thrall_http_post_restart_99",
+                        "payload": {
+                            "thrall_name": "Lianeele",
+                            "kin_id": "kin_lianeele_01",
+                            "owner_steam_id": "76561198000000001",
+                            "key_mode": "SERVER_24_7",
+                            "mode": "GUARD",
+                            "current_pos": {"x": 100.0, "y": 200.0, "z": 300.0},
+                            "equipped_weapon": "Steel Sword",
+                            "combat_target": "Hostile",
+                            "nearby_players_count": 1,
+                            "auto_rebind": True,
+                        },
+                    },
+                )
+                assert r_rebind.status_code == 200
+                assert len(registry) == 1
+                assert registry.get("thrall_http_1") is None
+                rebound = registry.get("thrall_http_post_restart_99")
+                assert rebound is not None
+                assert rebound.is_online
+                assert rebound.key_mode == KeyHostingMode.SERVER_24_7
+
+            logger.info("PASS: Localhost HTTP bridge (/health, /bootstrap/lines, /inbox, /outbox/lines, /outbox) verified.")
         finally:
             await http_bridge.stop()
             await kindroid.aclose()
@@ -791,7 +839,30 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
                 )
             )
             assert registry.get("Thrall_New_99").is_online
-            logger.info("PASS: Deduplication, live rename, local relative moves, and CLIENT_LOCAL privacy mode verified.")
+
+            # Post-restart auto-rebind of a CLIENT_LOCAL Kin must start offline until owner joins
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="Thrall_Restarted_100",
+                    payload={
+                        "thrall_name": "Ashley the Bold",
+                        "kin_id": "kin_ashley_01",
+                        "owner_steam_id": "player_A",
+                        "key_mode": "CLIENT_LOCAL",
+                        "mode": "GUARD",
+                        "current_pos": {"x": 1000.0, "y": 2000.0, "z": 50.0},
+                        "nearby_players_count": 1,
+                        "auto_rebind": True,
+                    },
+                )
+            )
+            assert len(registry) == 1
+            rebound_local = registry.get("Thrall_Restarted_100")
+            assert rebound_local is not None
+            assert rebound_local.key_mode == KeyHostingMode.CLIENT_LOCAL
+            assert not rebound_local.is_online
+            logger.info("PASS: Deduplication, live rename, local relative moves, auto-rebind, and CLIENT_LOCAL privacy mode verified.")
         finally:
             await kindroid.aclose()
 

@@ -360,6 +360,14 @@ class WorldEngine:
             key_mode = KeyHostingMode.SERVER_24_7
 
         raw_api_key = str(p.get("api_key", "")).strip()
+        auto_rebind = bool(p.get("auto_rebind", False))
+        if "owner_online" in p:
+            owner_online = bool(p["owner_online"])
+        elif auto_rebind:
+            # Post-restart auto-rebind: don't mark CLIENT_LOCAL owner online until they log in.
+            owner_online = False
+        else:
+            owner_online = True
 
         record = ThrallRecord(
             thrall_id=thrall_id,
@@ -370,7 +378,7 @@ class WorldEngine:
             kin_id=kin_id,
             owner_steam_id=owner_id,
             key_mode=key_mode,
-            owner_online=True,
+            owner_online=owner_online,
             mode=mode,
             current_pos=current_pos,
             target_pos=base_record.target_pos if base_record else None,
@@ -408,8 +416,14 @@ class WorldEngine:
         )
         self.registry.upsert(record, persist=True)
         if self.key_vault is not None:
+            if migrated_from is not None:
+                self.key_vault.migrate_thrall_key(
+                    migrated_from.thrall_id,
+                    record.thrall_id,
+                    persist=True,
+                )
             if key_mode == KeyHostingMode.CLIENT_LOCAL:
-                if bool(p.get("revoke_server_key", True)):
+                if not auto_rebind and bool(p.get("revoke_server_key", True)):
                     self.key_vault.remove_key(
                         owner_id=record.owner_steam_id,
                         thrall_id=record.thrall_id,
@@ -423,7 +437,8 @@ class WorldEngine:
                     persist=True,
                 )
         logger.info(
-            "Registered Kin thrall_id=%s name=%r kin_id=%s key_mode=%s at %s",
+            "%s Kin thrall_id=%s name=%r kin_id=%s key_mode=%s at %s",
+            "Auto-rebound" if auto_rebind else "Registered",
             record.thrall_id,
             record.thrall_name,
             record.kin_id,
