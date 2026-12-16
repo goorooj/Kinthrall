@@ -1183,7 +1183,11 @@ async def test_devious_desires_addon() -> None:
             assert any(fm.layer == "MOUTH" and fm.name == "Happy Smile" for fm in smile_f)
             assert cat.resolve_solo_pose("xyzzy_nonexistent_pose_999") is None
 
-            logger.info("PASS: Optional Devious Desires addon gating, official names, semantic description matching, solo/arm/face layers, Kin-to-Kin partner scenes, EQUIP_ON restraints, and POSE_EVENT feedback verified.")
+            # 9. Verify active_addons persists across WorldEngine restart (e.g. after .env edit)
+            engine_restarted = WorldEngine(cfg, registry, locations, kindroid, ipc)
+            assert engine_restarted.dd_addon_active, "Expected devious_desires to persist across bridge restart"
+
+            logger.info("PASS: Optional Devious Desires addon gating, official names, semantic description matching, solo/arm/face layers, Kin-to-Kin partner scenes, EQUIP_ON restraints, POSE_EVENT feedback, and restart persistence verified.")
         finally:
             await kindroid.aclose()
 

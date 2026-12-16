@@ -83,9 +83,41 @@ class WorldEngine:
         self._prompt_queue: asyncio.Queue[PromptJob] = asyncio.Queue()
         self._in_flight_tasks: set[asyncio.Task[Any]] = set()
         self._online_owners: set[str] = set()
-        self.active_addons: set[str] = set()
+        self._addons_path = config.registry_path.parent / "active_addons.json"
+        self.active_addons: set[str] = set(config.enabled_addons)
+        self._load_persisted_addons()
         self.dd_catalog: DeviousDesiresCatalog = DeviousDesiresCatalog()
         self._stop_event = asyncio.Event()
+
+    def _load_persisted_addons(self) -> None:
+        """Reload previously registered addons so bridge restarts keep them active."""
+        if not self._addons_path.exists():
+            return
+        try:
+            raw = json.loads(self._addons_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                for item in raw:
+                    aid = str(item).strip().lower()
+                    if aid:
+                        self.active_addons.add(aid)
+            if self.active_addons:
+                logger.info(
+                    "Restored persisted active addons from %s: %s",
+                    self._addons_path,
+                    sorted(self.active_addons),
+                )
+        except Exception as exc:
+            logger.warning("Failed to load persisted addons from %s: %s", self._addons_path, exc)
+
+    def _save_persisted_addons(self) -> None:
+        """Atomically persist active_addons so restarting Python doesn't drop them."""
+        try:
+            self._addons_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._addons_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(sorted(self.active_addons), indent=2), encoding="utf-8")
+            tmp.replace(self._addons_path)
+        except Exception as exc:
+            logger.warning("Failed to persist active addons to %s: %s", self._addons_path, exc)
 
     @property
     def dd_addon_active(self) -> bool:
@@ -772,6 +804,7 @@ class WorldEngine:
             logger.warning("ADDON_REGISTER missing addon_id: %r", event)
             return
         self.active_addons.add(addon_id)
+        self._save_persisted_addons()
         logger.info(
             "Registered optional addon %r%s (active_addons=%s)",
             addon_id,

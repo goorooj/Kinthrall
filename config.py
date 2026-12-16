@@ -47,6 +47,9 @@ class BridgeConfig:
     http_bridge_host: str = "127.0.0.1"
     http_bridge_port: int = 8765
 
+    # Optional comma-separated addon IDs to pre-enable (e.g. "devious_desires")
+    enabled_addons: tuple[str, ...] = ()
+
     @classmethod
     def from_env(cls, env_file: Path | str | None = None) -> BridgeConfig:
         """Load configuration from ``.env`` (if present) and process environment."""
@@ -90,6 +93,11 @@ class BridgeConfig:
             in ("1", "true", "yes", "on"),
             http_bridge_host=os.getenv("HTTP_BRIDGE_HOST", "127.0.0.1").strip(),
             http_bridge_port=int(os.getenv("HTTP_BRIDGE_PORT", "8765")),
+            enabled_addons=tuple(
+                a.strip().lower()
+                for a in os.getenv("ENABLED_ADDONS", "").split(",")
+                if a.strip()
+            ),
         )
 
 
