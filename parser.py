@@ -178,6 +178,41 @@ def resolve_relative_move(
     return None
 
 
+def _format_compact_inventory(items: Iterable[str], max_items: int) -> str:
+    """Deduplicate repeated stackable items (e.g. 'Infused Wraps x2') and cap count."""
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for raw in items:
+        item = str(raw).strip()
+        if not item:
+            continue
+        if item not in counts:
+            order.append(item)
+            counts[item] = 1
+        else:
+            counts[item] += 1
+    if not order:
+        return "Empty"
+    formatted = [
+        f"{name} x{counts[name]}" if counts[name] > 1 else name
+        for name in order[:max_items]
+    ]
+    if len(order) > max_items:
+        formatted.append(f"+{len(order) - max_items} more")
+    return ", ".join(formatted)
+
+
+def _format_compact_objects(objects: Iterable[str], max_items: int) -> str:
+    """Cap NearbyObjects list to the closest N entries to stay within prompt budget."""
+    clean = [str(o).strip() for o in objects if str(o).strip()]
+    if not clean:
+        return "None detected"
+    shown = clean[:max_items]
+    if len(clean) > max_items:
+        shown.append(f"+{len(clean) - max_items} more")
+    return ", ".join(shown)
+
+
 def build_system_prompt(
     thrall: ThrallRecord,
     event_prompt: str,
@@ -188,7 +223,17 @@ def build_system_prompt(
     time_of_day: str = "Day",
     dd_addon_active: bool = False,
 ) -> str:
-    """Build the full message sent to Kindroid with concise in-world system context."""
+    """Build the full message sent to Kindroid with concise in-world system context.
+
+    Guarantees ``[END SYSTEM CONTEXT]`` and ``event_prompt`` are NEVER cut off by
+    Kindroid's 4,000-character hard limit: if the prompt exceeds 3,950 chars,
+    lower-priority sections inside ``system_block`` are trimmed first.
+    """
+    max_len = 3950
+    clean_event = event_prompt.strip()
+    if len(clean_event) > 3500:
+        clean_event = clean_event[:3497].rstrip() + "..."
+
     nearby_list = list(nearby_kins)
     nearby_str = ", ".join(nearby_list) if nearby_list else "None"
 
@@ -204,44 +249,71 @@ def build_system_prompt(
         if thrall.nearby_players_count > 0
         else "None nearby"
     )
-    inv_str = ", ".join(thrall.inventory) if thrall.inventory else "Empty"
-    objects_str = ", ".join(thrall.nearby_objects) if thrall.nearby_objects else "None detected"
     pose_clause = f" | ActivePose={thrall.active_pose}" if (dd_addon_active and thrall.active_pose) else ""
-    dd_tags = (
-        build_dd_prompt_section(context_hint=f"{event_prompt} {inv_str} {objects_str}")
-        if dd_addon_active
-        else ""
-    )
 
-    system_block = (
-        "[SYSTEM CONTEXT — CONAN EXILES EXILED LANDS]\n"
-        f"You are {thrall.thrall_name}, a living companion and thrall in the Exiled Lands. "
-        "Stay completely in character at all times. Keep spoken lines vivid and concise.\n"
-        f"State: Mode={thrall.mode.value} | Location={location_label} {thrall.current_pos.format_short()} "
-        f"| Travel={travel_status} | Weapon={thrall.equipped_weapon} "
-        f"| Inventory={inv_str} "
-        f"| NearbyObjects={objects_str}{pose_clause} "
-        f"| CombatStance={thrall.combat_target} | Time={time_of_day} "
-        f"| NearbyPlayers={players_note} | NearbyCompanions={nearby_str}\n"
-        f"Known Landmarks: {loc_sample}\n"
-        "Append any applicable machine-readable action tags at the END of your reply:\n"
-        '  [CHAT: "Spoken text to broadcast in local chat"]\n'
-        "  [MODE: AUTONOMOUS] or [MODE: FOLLOW] or [MODE: GUARD]\n"
-        "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST/NE/NW/SE/SW 15m] or [MOVE: LocationName] (1m = 100 UE units; prefer direction+meters; never combine [MOVE] with [MODE: FOLLOW])\n"
-        "  [USE: ObjectName] (walk to and use an object from NearbyObjects, e.g. [USE: Bed], [USE: Chair], or [USE: Stop] to stop using)\n"
-        "  [EMOTE: EmoteName] (standalone, works anywhere: Sit, Sleep, Eat, Drink, Dance, Cheer, Wave, Bow, Salute, Kneel, Laugh, Clap, Sulk, Lean, Pray, Kiss, Lounge, Yawn, HandsOnHips, Stop)\n"
-        f"{dd_tags}"
-        "  [EQUIP: WeaponTypeOrName]\n"
-        "  [TARGET: Hostile | Passive | Clear]\n"
-        "Only include tags when you want to speak or take that action.\n"
-        "[END SYSTEM CONTEXT]\n\n"
+    def _assemble(
+        *,
+        max_inv: int,
+        max_obj: int,
+        include_landmarks: bool,
+        dd_hints: bool,
+    ) -> str:
+        inv_str = _format_compact_inventory(thrall.inventory, max_inv)
+        objects_str = _format_compact_objects(thrall.nearby_objects, max_obj)
+        dd_tags = (
+            build_dd_prompt_section(context_hint=clean_event, include_hints=dd_hints)
+            if dd_addon_active
+            else ""
+        )
+        landmarks_line = f"Known Landmarks: {loc_sample}\n" if (include_landmarks and loc_sample) else ""
+        system_block = (
+            "[SYSTEM CONTEXT — CONAN EXILES EXILED LANDS]\n"
+            f"You are {thrall.thrall_name}, a living companion and thrall in the Exiled Lands. "
+            "Stay completely in character at all times. Keep spoken lines vivid and concise.\n"
+            f"State: Mode={thrall.mode.value} | Location={location_label} {thrall.current_pos.format_short()} "
+            f"| Travel={travel_status} | Weapon={thrall.equipped_weapon} "
+            f"| Inventory={inv_str} "
+            f"| NearbyObjects={objects_str}{pose_clause} "
+            f"| CombatStance={thrall.combat_target} | Time={time_of_day} "
+            f"| NearbyPlayers={players_note} | NearbyCompanions={nearby_str}\n"
+            f"{landmarks_line}"
+            "Append any applicable machine-readable action tags at the END of your reply:\n"
+            '  [CHAT: "Spoken text to broadcast in local chat"]\n'
+            "  [MODE: AUTONOMOUS] or [MODE: FOLLOW] or [MODE: GUARD]\n"
+            "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST/NE/NW/SE/SW 15m] or [MOVE: LocationName] (1m = 100 UE units; prefer direction+meters; never combine [MOVE] with [MODE: FOLLOW])\n"
+            "  [USE: ObjectName] (walk to and use an object from NearbyObjects, e.g. [USE: Bed], [USE: Chair], or [USE: Stop] to stop using)\n"
+            "  [EMOTE: EmoteName] (standalone, works anywhere: Sit, Sleep, Eat, Drink, Dance, Cheer, Wave, Bow, Salute, Kneel, Laugh, Clap, Sulk, Lean, Pray, Kiss, Lounge, Yawn, HandsOnHips, Stop)\n"
+            f"{dd_tags}"
+            "  [EQUIP: WeaponTypeOrName]\n"
+            "  [TARGET: Hostile | Passive | Clear]\n"
+            "Only include tags when you want to speak or take that action.\n"
+            "[END SYSTEM CONTEXT]\n\n"
+        )
+        return f"{system_block}{clean_event}"
+
+    # Progressive priority-based trimming — always preserves [END SYSTEM CONTEXT] and event_prompt
+    profiles = (
+        dict(max_inv=12, max_obj=8, include_landmarks=True, dd_hints=True),
+        dict(max_inv=10, max_obj=6, include_landmarks=True, dd_hints=False),
+        dict(max_inv=8, max_obj=4, include_landmarks=False, dd_hints=False),
+        dict(max_inv=5, max_obj=2, include_landmarks=False, dd_hints=False),
     )
-    full_prompt = f"{system_block}{event_prompt.strip()}"
-    # Kindroid API enforces a 4000-character hard limit on "message"
-    max_len = 3950
-    if len(full_prompt) > max_len:
-        full_prompt = full_prompt[: max_len - 3].rstrip() + "..."
-    return full_prompt
+    full_prompt = ""
+    for prof in profiles:
+        full_prompt = _assemble(**prof)
+        if len(full_prompt) <= max_len:
+            return full_prompt
+
+    # Hard safety net: if a very long event_prompt still pushes over 3950, trim ONLY inside system_block
+    # so [END SYSTEM CONTEXT] + event_prompt are NEVER lost.
+    marker = "[END SYSTEM CONTEXT]\n\n"
+    suffix = f"{marker}{clean_event}"
+    allowed_prefix = max(0, max_len - len(suffix))
+    sys_head = full_prompt.split(marker, 1)[0]
+    if len(sys_head) > allowed_prefix:
+        cut = max(0, allowed_prefix - 4)
+        sys_head = sys_head[:cut].rstrip() + "...\n"
+    return f"{sys_head}{suffix}"[:max_len]
 
 
 def _unquote(raw_value: str) -> str:

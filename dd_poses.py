@@ -842,48 +842,48 @@ class DeviousDesiresCatalog:
         )
 
 
-# Context-aware prompt hints so Kindroid sees accurate official pose names + visual hints for the moment
+# Compact context-aware prompt hints (~180-230 chars each, max 1 group injected per turn)
 _CONTEXT_POSE_HINTS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"\b(collar|leash|bind|bound|tie|tied|restraint|cuff|gag|kneel|obey|submit|submissive|master|mistress|pet|bdsm|discipline|spank|punish|foot|feet|slave)\b", re.I),
-        "Submission/BDSM poses: Kneeling - Straight, Pose - Attention (upright obedient kneel), Pose - Wait (hands on thighs), Pose - Ready To Please (looking up eagerly), Pose - Table (all fours flat back), Pose - Stool (curled low), Pose - Doll Present (arched display), Pose - Butt Spread, Bound - Frogtie, Bound - Hogtied, Kneeling - Hands Tied; Partner: Scold & Kneel, Kiss Feet, Held And Spanked, Groped From Behind",
+        "Submission/BDSM poses: Kneeling - Straight, Pose - Attention, Pose - Wait, Pose - Ready To Please, Pose - Table (all fours), Pose - Stool, Pose - Doll Present, Bound - Frogtie, Bound - Hogtied, Kneeling - Hands Tied; Partner: Scold & Kneel, Kiss Feet, Held And Spanked",
     ),
     (
-        re.compile(r"\b(sex|fuck|bed|naked|nude|undress|horny|aroused|desire|lust|pleasure|oral|blowjob|cowgirl|doggy|missionary|intimate|make love|touch|strip|tease)\b", re.I),
-        "Intimate/Explicit poses: Lie On Ground - Seductive, Kneeling - Push Up Breasts, Pose - Show Off Butt, Masturbate (Female/Male); Partner: Sitting - Teasing (lap dance), Massage - Happy Ending, Cowgirl - Standard/Reverse/Hug, Missionary - Standard/Wrapped/Mating Press, Doggy - Standard/Standing/Lazy, Standing Full Nelson, Blowjob - Kneeling, Fellatio - Eating Out, Fingering, Lesbian - Scissoring, Lying - Spider",
+        re.compile(r"\b(sex|fuck|naked|nude|undress|horny|aroused|desire|lust|pleasure|oral|blowjob|cowgirl|doggy|missionary|intimate|make love|strip|tease)\b", re.I),
+        "Intimate/Explicit poses: Lie On Ground - Seductive, Kneeling - Push Up Breasts, Masturbate (Female/Male); Partner: Sitting - Teasing, Cowgirl - Standard/Reverse, Missionary - Standard/Mating Press, Doggy - Standard/Standing, Blowjob - Kneeling, Fellatio - Eating Out, Fingering, Lesbian - Scissoring",
     ),
     (
-        re.compile(r"\b(hug|kiss|cuddle|hold|embrace|carry|love|sweet|comfort|lap|spoon|romantic|affection)\b", re.I),
-        "Affection/Carry partner scenes: Hug, Romantic Hug, Backwards Hug, Touchy Hug, Romantic Kiss, Cuddle 1, Sitting - Comforting Hug, Sitting - Lie Head On Lap (lap pillow), Sit On Lap, Spooning (Left/Right), Hold Hands - Facing Each Other, Lifted Embrace, Carry - Bridal, Carry - Piggy Back, Carry - Over Shoulder, Massage - Back",
+        re.compile(r"\b(hug|kiss|cuddle|embrace|carry|love|comfort|lap|spoon|romantic|affection)\b", re.I),
+        "Affection/Carry scenes: Hug, Romantic Hug, Backwards Hug, Romantic Kiss, Cuddle 1, Sitting - Comforting Hug, Sitting - Lie Head On Lap, Sit On Lap, Spooning (Left), Hold Hands - Facing Each Other, Carry - Bridal, Carry - Piggy Back, Massage - Back",
     ),
     (
-        re.compile(r"\b(chair|throne|sit|seat|stool|tavern|table|bar|drink|eat|ale|wine|cup|tankard)\b", re.I),
-        "Chair/Tavern poses: Sit On Chair - Default/Relaxed/Crossed/Cocky/Throne (Female)/Chill Backward (straddling chair)/Lean On Table/Legs Up (High)/Legs Up (Spread)/Tied, Lean On - Table, Drinking (Female), Eating (Female); Arms: Object - Hold Tankard, Object - Hold Goblet, Object - Carry Serving Plate",
+        re.compile(r"\b(chair|throne|sit|seat|stool|tavern|bar|drink|eat|ale|wine|tankard)\b", re.I),
+        "Chair/Tavern poses: Sit On Chair - Default/Relaxed/Crossed/Throne (Female)/Chill Backward/Lean On Table/Legs Up (Spread)/Tied, Lean On - Table, Drinking (Female); Arms: Object - Hold Tankard, Object - Carry Serving Plate",
     ),
     (
-        re.compile(r"\b(sleep|tired|rest|nap|lounge|lie|lay|camp|fire|night)\b", re.I),
-        "Rest/Lounge poses: Lie On Ground - Lounging, Lie On Ground - Seductive, Lie On Ground - Cute Belly, Lie On Ground - Curled Left, Sleep - On Back (Female), Sleep - Left Side (Female), Sit On Ground - Campfire Cross, Sit On Ground - On Side Relaxed; Partner: Spooning (Left), Curled Up Spooning (Left)",
+        re.compile(r"\b(sleep|tired|rest|nap|lounge|lie|lay|bed|camp|fire|night)\b", re.I),
+        "Rest/Lounge poses: Lie On Ground - Lounging, Lie On Ground - Seductive, Lie On Ground - Cute Belly, Sleep - On Back (Female), Sleep - Left Side (Female), Sit On Ground - Campfire Cross; Partner: Spooning (Left)",
     ),
     (
         re.compile(r"\b(dance|music|sing|lute|fiddle|flute|entertain|perform|party|celebrate)\b", re.I),
         "Dance/Music poses: Belly Dance, Sexy Dance, Dance - Seductive, Dance - Salsa, Dance - Twerk, Play Lute, Play Fiddle, Play Flute, Blow Horn",
     ),
     (
-        re.compile(r"\b(cook|clean|sweep|dust|chore|work|smith|craft|forge|kitchen|maid)\b", re.I),
-        "Work/Chore poses: Object - Cutting Food, Object - Frying, Object - Stirring, Object - Sweeping, Object - Feather Dusting, Object - Washing Dishes, Object - Wiping Floor, Smithing, Woodworking, Tinkering",
+        re.compile(r"\b(cook|clean|sweep|dust|chore|smith|craft|forge|kitchen|maid)\b", re.I),
+        "Work/Chore poses: Object - Cutting Food, Object - Frying, Object - Stirring, Object - Sweeping, Object - Feather Dusting, Object - Washing Dishes, Smithing, Woodworking",
     ),
     (
         re.compile(r"\b(magic|spell|sorcery|ritual|pray|god|crom|set|mitra|temple|altar|levitate)\b", re.I),
-        "Magic/Religion poses: Spell - Idle 1, Spell - Flourish, Spell - Cast Area, Sorcery - Ritual, Sorcery - Bloodritual, Levitate - Standing, Religion - Praying, Religion - Praying On Knees, Summoning",
+        "Magic/Religion poses: Spell - Idle 1, Spell - Flourish, Sorcery - Ritual, Sorcery - Bloodritual, Levitate - Standing, Religion - Praying, Religion - Praying On Knees, Summoning",
     ),
     (
-        re.compile(r"\b(guard|fight|battle|combat|wound|hurt|injur|defeat|bleed|weapon|sword|spear|sneak|hide)\b", re.I),
-        "Combat/Injury poses: Idle - Palace Guard, Idle - Weapon On Shoulder, Idle - Lean On Weapon, Idle - Boxing, Sneaky - Peek Right, Injured - Idle, Exhausted, Cowering, Defeat - Unconscious, Surrender",
+        re.compile(r"\b(guard|fight|battle|combat|wound|hurt|injur|defeat|bleed|sneak|hide)\b", re.I),
+        "Combat/Injury poses: Idle - Palace Guard, Idle - Weapon On Shoulder, Idle - Boxing, Sneaky - Peek Right, Injured - Idle, Exhausted, Cowering, Defeat - Unconscious, Surrender",
     ),
 ]
 
 
-def suggest_poses_for_context(context_hint: str, *, max_groups: int = 2) -> str:
+def suggest_poses_for_context(context_hint: str, *, max_groups: int = 1) -> str:
     """Return a compact hint line of accurate official DD pose names matching the current scene."""
     if not context_hint:
         return ""
@@ -898,14 +898,14 @@ def suggest_poses_for_context(context_hint: str, *, max_groups: int = 2) -> str:
     return "  Scene-matched poses: " + " | ".join(matched) + "\n"
 
 
-def build_dd_prompt_section(context_hint: str = "") -> str:
-    """Concise prompt block injected ONLY when the Devious Desires addon is active."""
-    ctx_line = suggest_poses_for_context(context_hint)
+def build_dd_prompt_section(context_hint: str = "", *, include_hints: bool = True) -> str:
+    """Concise prompt block (~750-980 chars) injected ONLY when the Devious Desires addon is active."""
+    ctx_line = suggest_poses_for_context(context_hint) if include_hints else ""
     return (
-        "  [POSE: PoseName] (Devious Desires solo pose — use an exact name or natural description, e.g. Belly Dance, Sit On Ground - Crossed Legs, Sit On Chair - Throne (Female), Lie On Ground - Seductive, Lie On Ground - Lounging, Sleep - Left Side (Female), Idle - Cross Arms (Female), Lean - On Wall, Kneel, Pose - Table, Pose - Ready To Please, Bound - Frogtie, Play Lute, Masturbate (Female), or Stop)\n"
-        "  [ARMS: ArmPose] (layer arm pose: Converse - Arm On Hips (Both), Converse - Cover Face, Converse - Facepalm, Religion - Arms Pray, Surrender - Arms Up, Object - Read Book, Object - Hold Tankard, Cover Up (Top Only), Restraint - Behind Back, Restraint - Armbinder, or Stop)\n"
-        "  [FACE: Expression] (layer eyes+mouth: Happy, Smile, Smirk, Wink, Blush, Pleading, Lustful, Bite Lip, Ahegao, O-Face, Angry, Pout, Scared, Tired, Closed Eyes, or Stop)\n"
-        "  [PARTNER_POSE: SceneName | PartnerName] (2-actor synced scene with a nearby player or companion — e.g. Hug, Romantic Hug, Backwards Hug, Romantic Kiss, Cuddle 1, Sitting - Lie Head On Lap, Sit On Lap, Spooning (Left), Carry - Bridal, Massage - Back, Held And Spanked, Scold & Kneel, Kiss Feet, Sitting - Teasing, Cowgirl - Standard, Cowgirl - Reverse, Missionary - Standard, Missionary - Mating Press, Doggy - Standard, Doggy - Standing, Blowjob - Kneeling, Fellatio - Eating Out, Handjob - Kneeling, Fingering, Lesbian - Scissoring, Standing Full Nelson; append | swap to trade roles; [POSE: Stop] to end)\n"
-        "  [EQUIP_ON: ItemName | PartnerName] (take a wearable item, collar, gag, cuff, blindfold, or restraint from your Inventory and equip it on a nearby player, companion, or Self)\n"
+        "  [POSE: PoseName] (Devious Desires solo pose — exact name or description, e.g. Belly Dance, Sit On Ground - Crossed Legs, Sit On Chair - Throne (Female), Lie On Ground - Seductive, Sleep - Left Side (Female), Idle - Cross Arms (Female), Lean - On Wall, Kneel, Pose - Table, Pose - Ready To Please, Bound - Frogtie, Play Lute, Masturbate (Female), or Stop)\n"
+        "  [ARMS: ArmPose] (layer arms: Converse - Arm On Hips (Both), Converse - Cover Face, Religion - Arms Pray, Surrender - Arms Up, Object - Read Book, Object - Hold Tankard, Cover Up (Top Only), Restraint - Behind Back, or Stop)\n"
+        "  [FACE: Expression] (layer face: Happy, Smile, Smirk, Wink, Blush, Pleading, Lustful, Bite Lip, Ahegao, Angry, Pout, Scared, Tired, Closed Eyes, or Stop)\n"
+        "  [PARTNER_POSE: SceneName | PartnerName] (2-actor scene with nearby player/companion, e.g. Hug, Romantic Kiss, Cuddle 1, Sitting - Lie Head On Lap, Sit On Lap, Spooning (Left), Carry - Bridal, Massage - Back, Held And Spanked, Scold & Kneel, Kiss Feet, Cowgirl - Standard, Missionary - Standard, Doggy - Standard, Blowjob - Kneeling, Fingering, Lesbian - Scissoring; add | swap to trade roles; [POSE: Stop] to end)\n"
+        "  [EQUIP_ON: ItemName | PartnerName] (equip a wearable/collar/restraint from Inventory onto a nearby player, companion, or Self)\n"
         f"{ctx_line}"
     )

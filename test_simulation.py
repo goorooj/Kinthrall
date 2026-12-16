@@ -1187,7 +1187,57 @@ async def test_devious_desires_addon() -> None:
             engine_restarted = WorldEngine(cfg, registry, locations, kindroid, ipc)
             assert engine_restarted.dd_addon_active, "Expected devious_desires to persist across bridge restart"
 
-            logger.info("PASS: Optional Devious Desires addon gating, official names, semantic description matching, solo/arm/face layers, Kin-to-Kin partner scenes, EQUIP_ON restraints, POSE_EVENT feedback, and restart persistence verified.")
+            # 10. Prompt budget protection: large inventory + many benches + DD active + long chat
+            # must NEVER truncate [END SYSTEM CONTEXT] or event_prompt!
+            from models import ThrallRecord
+            heavy_thrall = ThrallRecord(
+                thrall_id="Thrall_Heavy",
+                thrall_name="Ashley",
+                kin_id="kin_ashley",
+                inventory=[
+                    "Champion's Helmet", "Champion's Chestguard", "Champion's Gauntlets",
+                    "Champion's Leggings", "Champion's Boots", "Star Metal Great Sword",
+                    "Infused Wraps", "Infused Wraps", "Pure Aloe Extract", "Pure Aloe Extract",
+                ] + [f"Extra Relic {i}" for i in range(15)],
+                nearby_objects=[
+                    "Saddler's Worktable (15m)", "Torturer's Worktable (20m)",
+                    "Improved Horticulturist's Bench (21m)", "Arcane Conflagurator (21m)",
+                    "Arcane Caminus (20m)", "Precision Alchemist's Bench (19m)",
+                    "Precision Firebowl Cauldron (20m)", "Improved Furnace (Kiln) (17m)",
+                    "Garrison Armorer's Bench (18m)", "Plant-Based Tannery (14m)",
+                    "Precision Tannery (21m)", "Improved Tanner's Table (15m)",
+                ],
+                nearby_players_count=1,
+                last_chat_player_name="Daddy",
+            )
+            normal_ev = '[Local player Daddy says]: "Put the collar on Clara and kneel!"'
+            normal_prompt = build_system_prompt(
+                heavy_thrall,
+                normal_ev,
+                location_label="near Noob River (~235m away)",
+                nearby_kins=["Clara"],
+                known_locations=locations.names,
+                dd_addon_active=True,
+            )
+            assert len(normal_prompt) <= 3950
+            assert "Infused Wraps x2" in normal_prompt
+            assert "[END SYSTEM CONTEXT]" in normal_prompt
+            assert normal_prompt.endswith(normal_ev)
+
+            huge_ev = '[Local player Daddy says]: "' + ("Keep holding that pose! " * 80) + 'END_MARKER"'
+            huge_prompt = build_system_prompt(
+                heavy_thrall,
+                huge_ev,
+                location_label="near Noob River (~235m away)",
+                nearby_kins=["Clara"],
+                known_locations=locations.names,
+                dd_addon_active=True,
+            )
+            assert len(huge_prompt) <= 3950
+            assert "[END SYSTEM CONTEXT]" in huge_prompt
+            assert "END_MARKER" in huge_prompt
+
+            logger.info("PASS: Optional Devious Desires addon gating, official names, semantic description matching, solo/arm/face layers, Kin-to-Kin partner scenes, EQUIP_ON restraints, POSE_EVENT feedback, prompt budget protection, and restart persistence verified.")
         finally:
             await kindroid.aclose()
 
