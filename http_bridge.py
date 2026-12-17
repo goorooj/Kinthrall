@@ -108,6 +108,31 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
             ]
         )
 
+    if ctype == "CAST_SPELL":
+        pos = p.get("pos") or {}
+        dpos = p.get("dest_pos") or {}
+        return "|".join(
+            [
+                "CAST_SPELL",
+                tid,
+                _clean_field(p.get("caster_type", "PLAYER")),
+                _clean_field(p.get("caster_name", "")),
+                _clean_field(p.get("effect_type", "VFX_ONLY")),
+                f"{float(p.get('radius_m', 12.0)):.1f}",
+                f"{float(p.get('magnitude', 50.0)):.1f}",
+                _clean_field(p.get("target_filter", "ALL")),
+                _clean_field(p.get("vfx_key", "Sparks")),
+                _clean_field(p.get("sound_cue", "LYRE_MYSTIC")),
+                _clean_field(p.get("extra_param", "")),
+                f"{float(pos.get('x', 0.0)):.2f}",
+                f"{float(pos.get('y', 0.0)):.2f}",
+                f"{float(pos.get('z', 0.0)):.2f}",
+                f"{float(dpos.get('x', 0.0)):.2f}",
+                f"{float(dpos.get('y', 0.0)):.2f}",
+                f"{float(dpos.get('z', 0.0)):.2f}",
+            ]
+        )
+
     if ctype == "SPAWN_OR_TELEPORT":
         pos = p.get("pos") or {}
         tpos = p.get("target_pos")

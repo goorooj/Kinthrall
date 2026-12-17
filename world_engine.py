@@ -27,6 +27,12 @@ from models import (
 )
 from parser import build_system_prompt, parse_action_response, resolve_relative_move
 from registry import KinRegistry, LocationDirectory
+from songweaver import (
+    SongweaverEngine,
+    SpellOutcome,
+    extract_player_sing_query,
+    get_caster_style,
+)
 
 logger = logging.getLogger("conan_kindroid_bridge.world_engine")
 
@@ -72,6 +78,7 @@ class WorldEngine:
         ipc_bridge: IPCBridge,
         *,
         key_vault: KeyVault | None = None,
+        songweaver: SongweaverEngine | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config
@@ -92,6 +99,18 @@ class WorldEngine:
         self.active_addons: set[str] = set(config.enabled_addons)
         self._load_persisted_addons()
         self.dd_catalog: DeviousDesiresCatalog = DeviousDesiresCatalog()
+        self.songweaver: SongweaverEngine = songweaver or SongweaverEngine(
+            provider=config.songweaver_provider,
+            api_url=config.songweaver_api_url,
+            api_key=config.songweaver_api_key or config.gemini_api_key,
+            model=config.songweaver_model or config.gemini_model,
+            player_cooldown_sec=config.songweaver_player_cooldown_sec,
+            kin_cooldown_sec=config.songweaver_kin_cooldown_sec,
+            allow_items=config.songweaver_allow_items,
+            allow_keys=config.songweaver_allow_keys,
+            allow_teleport=config.songweaver_allow_teleport,
+        )
+        self._recent_player_sings: dict[tuple[str, str], float] = {}
         self._stop_event = asyncio.Event()
 
     def _load_persisted_addons(self) -> None:
@@ -128,6 +147,11 @@ class WorldEngine:
     def dd_addon_active(self) -> bool:
         """Whether the optional Kinthrall_DeviousDesires addon mod has registered."""
         return "devious_desires" in self.active_addons
+
+    @property
+    def songweaver_addon_active(self) -> bool:
+        """Whether the optional Kinthrall_Songweaver addon mod has registered."""
+        return "songweaver" in self.active_addons
 
     def request_stop(self) -> None:
         """Signal all background loops to terminate cleanly."""
@@ -226,6 +250,7 @@ class WorldEngine:
             known_locations=self.locations.names,
             time_of_day=current_time_of_day(),
             dd_addon_active=self.dd_addon_active,
+            songweaver_addon_active=self.songweaver_addon_active,
         )
 
         # Client-local privacy mode: API key never leaves the owning player's PC.
@@ -400,7 +425,7 @@ class WorldEngine:
         elif etype == "PLAYER_PROXIMITY_UPDATE":
             await self._handle_player_proximity_update(event)
         elif etype == "PLAYER_CHAT":
-            self._handle_player_chat(event, now)
+            await self._handle_player_chat(event, now)
         elif etype == "COMBAT_ALERT":
             self._handle_combat_alert(event, now)
         elif etype == "CLIENT_KINDROID_REPLY":
@@ -413,6 +438,8 @@ class WorldEngine:
             self._handle_addon_register(event)
         elif etype == "POSE_EVENT":
             self._handle_pose_event(event, now)
+        elif etype == "SPELL_EVENT":
+            self._handle_spell_event(event, now)
         else:
             logger.warning("Unhandled inbox event type: %s", etype)
 
@@ -781,12 +808,24 @@ class WorldEngine:
 
         return recipients
 
-    def _handle_player_chat(self, event: InboxEvent, now: float) -> None:
+    async def _handle_player_chat(self, event: InboxEvent, now: float) -> None:
         p = event.payload
         player_name = str(p.get("player_name", "Exile"))
         message = str(p.get("message", p.get("text", ""))).strip()
         if not message:
             return
+
+        # Songweaver player trigger (!sing <Song Name or Lyrics>, /sing, ♪, [SING: ...])
+        if self.songweaver_addon_active:
+            song_query = extract_player_sing_query(message)
+            if song_query:
+                await self._handle_player_songweave(
+                    event=event,
+                    player_name=player_name,
+                    song_query=song_query,
+                    now=now,
+                )
+                return
 
         recipients: list[ThrallRecord] = []
         explicit_id = self._resolve_event_thrall_id(event)
@@ -882,6 +921,247 @@ class WorldEngine:
                 source="player_chat",
             )
         self.registry.save()
+
+    def _handle_spell_event(self, event: InboxEvent, now: float) -> None:
+        """Log optional execution feedback reported by Kinthrall_Songweaver."""
+        p = event.payload
+        status = str(p.get("status", "")).strip().upper()
+        caster = str(p.get("caster_name", "")).strip()
+        effect = str(p.get("effect_type", "")).strip()
+        logger.info(
+            "SPELL_EVENT status=%s caster=%r effect=%r thrall_id=%r",
+            status,
+            caster,
+            effect,
+            event.thrall_id,
+        )
+
+    async def _handle_player_songweave(
+        self,
+        *,
+        event: InboxEvent,
+        player_name: str,
+        song_query: str,
+        now: float,
+    ) -> None:
+        """Resolve a player's !sing command via Songweaver and notify all nearby Kins."""
+        p = event.payload
+        dedup_key = (player_name.strip().lower(), song_query.strip().lower())
+        mono_now = time.monotonic()
+        for k in [k for k, ts in self._recent_player_sings.items() if mono_now - ts > 5.0]:
+            self._recent_player_sings.pop(k, None)
+        last_seen = self._recent_player_sings.get(dedup_key)
+        if last_seen is not None and (mono_now - last_seen) < 3.0:
+            logger.debug(
+                "Skipping duplicate player !sing mirror from %r (%r)",
+                player_name,
+                song_query,
+            )
+            return
+        self._recent_player_sings[dedup_key] = mono_now
+
+        caster_pos: Position | None = None
+        if isinstance(p.get("pos"), dict):
+            caster_pos = Position.model_validate(p["pos"])
+        explicit_id = self._resolve_event_thrall_id(event)
+        anchor_thrall = self.registry.get(explicit_id) if explicit_id else None
+        if caster_pos is None and anchor_thrall is not None:
+            caster_pos = anchor_thrall.current_pos
+
+        if caster_pos is not None:
+            radius = float(p.get("radius", self.config.kin_chat_radius_units))
+            nearby_kins = [
+                rec for rec, _ in self.registry.find_nearby(caster_pos, radius, only_online=True)
+            ]
+        else:
+            nearby_kins = [
+                rec for rec in self.registry.all() if rec.is_online and rec.nearby_players_count > 0
+            ]
+            if anchor_thrall is not None and anchor_thrall.is_online and anchor_thrall not in nearby_kins:
+                nearby_kins.append(anchor_thrall)
+
+        anchor_tid = anchor_thrall.thrall_id if anchor_thrall is not None else (
+            nearby_kins[0].thrall_id if nearby_kins else "PLAYER"
+        )
+        effective_pos = caster_pos or (
+            nearby_kins[0].current_pos if nearby_kins else Position(x=0.0, y=0.0, z=0.0)
+        )
+
+        caster_style: str = "lute"
+        if "player_inventory" in p:
+            inv_items = self._parse_inventory_items(p["player_inventory"])
+            detected = get_caster_style(inv_items)
+            if detected is None and self.config.songweaver_require_player_lute:
+                await self._emit_songweaver_system_note(
+                    anchor_tid,
+                    effective_pos,
+                    f"*{player_name} hums a few notes, but without a Songweaver's Lute or Resonance Stone the weave stays silent.*",
+                )
+                return
+            if detected is not None:
+                caster_style = detected
+        elif p.get("player_has_lute") is False and self.config.songweaver_require_player_lute:
+            await self._emit_songweaver_system_note(
+                anchor_tid,
+                effective_pos,
+                f"*{player_name} tries to catch the weave, but needs a Songweaver's Lute in their pack.*",
+            )
+            return
+
+        caster_key = f"player:{player_name.strip().lower()}"
+        rem_cd = self.songweaver.check_cooldown(caster_key, is_kin=False)
+        if rem_cd > 0.0:
+            logger.info(
+                "Songweaver player cooldown active for %r (%.1fs left); skipping %r",
+                player_name,
+                rem_cd,
+                song_query,
+            )
+            return
+
+        nearby_objects: list[str] = []
+        for k in nearby_kins:
+            for obj in k.nearby_objects:
+                if obj not in nearby_objects:
+                    nearby_objects.append(obj)
+
+        outcome = await self.songweaver.adjudicate_song(
+            caster_key=caster_key,
+            caster_name=player_name,
+            song_query=song_query,
+            caster_style="resonance" if caster_style == "resonance" else "lute",
+            location_label=self.locations.describe_position(effective_pos),
+            time_of_day=current_time_of_day(),
+            nearby_allies=[k.thrall_name for k in nearby_kins],
+            nearby_objects=nearby_objects,
+            known_locations=self.locations.names,
+        )
+
+        await self._broadcast_spell_outcome(
+            outcome=outcome,
+            caster_type="PLAYER",
+            caster_id=player_name,
+            anchor_thrall_id=anchor_tid,
+            caster_pos=effective_pos,
+            notify_kins=nearby_kins,
+            now=now,
+        )
+
+    async def _emit_songweaver_system_note(
+        self,
+        anchor_thrall_id: str,
+        pos: Position,
+        message: str,
+    ) -> None:
+        cmd = OutboxCommand(
+            command_type="LOCAL_CHAT",
+            thrall_id=anchor_thrall_id,
+            payload={
+                "thrall_name": "The Weave",
+                "message": message,
+                "pos": pos.model_dump(),
+            },
+        )
+        await self.ipc_bridge.write_commands([cmd])
+
+    async def _broadcast_spell_outcome(
+        self,
+        *,
+        outcome: SpellOutcome,
+        caster_type: str,
+        caster_id: str,
+        anchor_thrall_id: str,
+        caster_pos: Position,
+        notify_kins: list[ThrallRecord],
+        now: float,
+    ) -> list[OutboxCommand]:
+        """Emit LOCAL_CHAT narration + CAST_SPELL commands to UE5 and notify nearby Kins."""
+        out_cmds: list[OutboxCommand] = [
+            OutboxCommand(
+                command_type="LOCAL_CHAT",
+                thrall_id=anchor_thrall_id,
+                payload={
+                    "thrall_name": "The Weave",
+                    "message": f"*{outcome.narration}*",
+                    "pos": caster_pos.model_dump(),
+                },
+            )
+        ]
+
+        teleported_to: tuple[str, Position] | None = None
+        for eff in outcome.effects:
+            dest_pos_dict = {"x": 0.0, "y": 0.0, "z": 0.0}
+            if eff.effect_type == "TELEPORT_PARTY" and eff.extra_param:
+                resolved_loc = self.locations.resolve(eff.extra_param)
+                if resolved_loc is not None:
+                    loc_name, loc_pos = resolved_loc
+                    eff.extra_param = loc_name
+                    eff.dest_x, eff.dest_y, eff.dest_z = loc_pos.x, loc_pos.y, loc_pos.z
+                    dest_pos_dict = loc_pos.model_dump()
+                    teleported_to = (loc_name, loc_pos)
+                else:
+                    # Unknown landmark — never emit a zero-coord teleport
+                    eff.effect_type = "VFX_ONLY"
+                    eff.extra_param = ""
+
+            out_cmds.append(
+                OutboxCommand(
+                    command_type="CAST_SPELL",
+                    thrall_id=anchor_thrall_id,
+                    payload={
+                        "caster_type": caster_type,
+                        "caster_name": outcome.caster_name,
+                        "caster_id": caster_id,
+                        "effect_type": eff.effect_type,
+                        "radius_m": eff.radius_m,
+                        "magnitude": eff.magnitude,
+                        "target_filter": eff.target_filter,
+                        "vfx_key": eff.vfx_key,
+                        "sound_cue": eff.sound_cue,
+                        "extra_param": eff.extra_param,
+                        "pos": caster_pos.model_dump(),
+                        "dest_pos": dest_pos_dict,
+                    },
+                )
+            )
+
+        await self.ipc_bridge.write_commands(out_cmds)
+
+        # If the song teleported the party, sync nearby Kins' registry positions immediately
+        if teleported_to is not None:
+            dest_name, dest_pos = teleported_to
+            for kin in notify_kins:
+                if kin.is_online:
+                    kin.current_pos = dest_pos.model_copy()
+                    kin.target_pos = None
+                    kin.target_location_name = None
+            if caster_type == "THRALL":
+                caster_kin = self.registry.get(caster_id)
+                if caster_kin is not None:
+                    caster_kin.current_pos = dest_pos.model_copy()
+                    caster_kin.target_pos = None
+                    caster_kin.target_location_name = None
+
+        # Feed the song + vivid side-effect straight into EVERY nearby connected Kin!
+        side_clause = f" Side effect felt nearby: {outcome.side_effect_note}" if outcome.side_effect_note else ""
+        tp_clause = f" The entire party was magically whisked straight to {teleported_to[0]}!" if teleported_to else ""
+        event_text = (
+            f'[SPELLSONG EVENT]: {outcome.caster_name} sang "{outcome.song_query}". '
+            f"{outcome.narration}{tp_clause}{side_clause} "
+            "React naturally in character to the music and what just happened."
+        )
+        for kin in notify_kins:
+            if not kin.is_online:
+                continue
+            if caster_type == "PLAYER":
+                kin.last_human_chat_ts = now
+                kin.last_chat_player_name = outcome.caster_name
+                self._reset_all_pairs_for_thrall(kin)
+            self.enqueue_prompt(kin.thrall_id, event_text, source="spellsong")
+
+        if notify_kins:
+            self.registry.save()
+        return out_cmds
 
     def _handle_combat_alert(self, event: InboxEvent, now: float) -> None:
         thrall_id = self._resolve_event_thrall_id(event)
@@ -1211,10 +1491,11 @@ class WorldEngine:
                 action.face_expression,
                 action.partner_pose,
                 action.equip_on_partner,
+                action.sing,
             )
         ):
             logger.info(
-                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r",
+                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r sing=%r",
                 thrall.thrall_name,
                 thrall.thrall_id,
                 action.mode.value if action.mode else None,
@@ -1228,6 +1509,7 @@ class WorldEngine:
                 action.face_expression,
                 action.partner_pose,
                 action.equip_on_partner,
+                action.sing,
             )
 
         # Emit weapon equip and combat stance BEFORE mode/movement commands so
@@ -1567,6 +1849,70 @@ class WorldEngine:
                         )
                     )
 
+        # Songweaver autonomous Kin casting ([SING: ...]) — requires Lute or Resonance Stone in backpack!
+        kin_spell_outcome: SpellOutcome | None = None
+        if self.songweaver_addon_active and action.sing:
+            raw_song = action.sing.strip()
+            caster_style = get_caster_style(thrall.inventory)
+            if not raw_song:
+                pass
+            elif caster_style is None:
+                logger.info(
+                    "Ignored [SING: %r] from %s: no Lute or Resonance Stone in inventory (%r).",
+                    raw_song,
+                    thrall.thrall_name,
+                    thrall.inventory,
+                )
+            else:
+                caster_key = f"kin:{thrall.thrall_id}"
+                rem_cd = self.songweaver.check_cooldown(caster_key, is_kin=True)
+                if rem_cd > 0.0:
+                    logger.info(
+                        "Ignored [SING: %r] from %s: Kin Songweaver cooldown active (%.1fs left).",
+                        raw_song,
+                        thrall.thrall_name,
+                        rem_cd,
+                    )
+                else:
+                    peer_pairs = self.registry.find_nearby(
+                        thrall.current_pos,
+                        self.config.kin_chat_radius_units,
+                        exclude_thrall_id=thrall.thrall_id,
+                        exclude_kin_id=thrall.kin_id,
+                        only_online=True,
+                    )
+                    ally_names = [peer.thrall_name for peer, _ in peer_pairs]
+                    if thrall.last_chat_player_name:
+                        ally_names.insert(0, thrall.last_chat_player_name)
+
+                    kin_spell_outcome = await self.songweaver.adjudicate_song(
+                        caster_key=caster_key,
+                        caster_name=thrall.thrall_name,
+                        song_query=raw_song,
+                        caster_style=caster_style,
+                        location_label=self.locations.describe_position(thrall.current_pos),
+                        time_of_day=current_time_of_day(),
+                        nearby_allies=ally_names,
+                        nearby_objects=thrall.nearby_objects,
+                        known_locations=self.locations.names,
+                    )
+
+                    # Optional DD visual polish: play DD 'Play Lute' pose if DD addon is active and no explicit pose
+                    if self.dd_addon_active and caster_style == "lute" and not action.pose:
+                        lute_pose = self.dd_catalog.resolve_solo_pose("Play Lute")
+                        if lute_pose is not None:
+                            outbox_cmds.append(
+                                OutboxCommand(
+                                    command_type="PLAY_POSE",
+                                    thrall_id=thrall.thrall_id,
+                                    payload={
+                                        "layer": "POSE",
+                                        "montage": lute_pose.asset_path,
+                                        "label": lute_pose.name,
+                                    },
+                                )
+                            )
+
         if action.chat_text:
             outbox_cmds.append(
                 OutboxCommand(
@@ -1582,6 +1928,29 @@ class WorldEngine:
 
         self.registry.save()
         emitted = await self.ipc_bridge.emit_for_thrall(thrall, outbox_cmds)
+
+        # Broadcast autonomous Kin spellsong outcome & notify nearby peers
+        if kin_spell_outcome is not None:
+            peer_kins = [
+                peer
+                for peer, _ in self.registry.find_nearby(
+                    thrall.current_pos,
+                    self.config.kin_chat_radius_units,
+                    exclude_thrall_id=thrall.thrall_id,
+                    exclude_kin_id=thrall.kin_id,
+                    only_online=True,
+                )
+            ]
+            spell_cmds = await self._broadcast_spell_outcome(
+                outcome=kin_spell_outcome,
+                caster_type="THRALL",
+                caster_id=thrall.thrall_id,
+                anchor_thrall_id=thrall.thrall_id,
+                caster_pos=thrall.current_pos,
+                notify_kins=peer_kins,
+                now=now,
+            )
+            emitted.extend(spell_cmds)
 
         # Always route Kin-to-Kin proximity chat in Python (even when 0 players are online)
         forwarded_ids: list[str] = []

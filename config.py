@@ -48,8 +48,22 @@ class BridgeConfig:
     http_bridge_host: str = "127.0.0.1"
     http_bridge_port: int = 8765
 
-    # Optional comma-separated addon IDs to pre-enable (e.g. "devious_desires")
+    # Optional comma-separated addon IDs to pre-enable (e.g. "devious_desires,songweaver")
     enabled_addons: tuple[str, ...] = ()
+
+    # Optional Kinthrall_Songweaver addon settings (OpenRouter / Grok / Groq / OpenAI / Gemini / Ollama)
+    songweaver_provider: str = "auto"
+    songweaver_api_url: str = ""
+    songweaver_api_key: str = ""
+    songweaver_model: str = ""
+    gemini_api_key: str = ""
+    gemini_model: str = ""
+    songweaver_player_cooldown_sec: float = 15.0
+    songweaver_kin_cooldown_sec: float = 60.0
+    songweaver_require_player_lute: bool = False
+    songweaver_allow_items: bool = True
+    songweaver_allow_keys: bool = True
+    songweaver_allow_teleport: bool = True
 
     @classmethod
     def from_env(cls, env_file: Path | str | None = None) -> BridgeConfig:
@@ -101,6 +115,37 @@ class BridgeConfig:
                 for a in os.getenv("ENABLED_ADDONS", "").split(",")
                 if a.strip()
             ),
+            songweaver_provider=os.getenv("SONGWEAVER_PROVIDER", "auto").strip().lower()
+            or "auto",
+            songweaver_api_url=os.getenv("SONGWEAVER_API_URL", "").strip(),
+            songweaver_api_key=os.getenv("SONGWEAVER_API_KEY", "").strip(),
+            songweaver_model=os.getenv("SONGWEAVER_MODEL", "").strip(),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_model=os.getenv("GEMINI_MODEL", "").strip(),
+            songweaver_player_cooldown_sec=float(
+                os.getenv("SONGWEAVER_PLAYER_COOLDOWN_SEC", "15.0")
+            ),
+            songweaver_kin_cooldown_sec=float(
+                os.getenv("SONGWEAVER_KIN_COOLDOWN_SEC", "60.0")
+            ),
+            songweaver_require_player_lute=os.getenv(
+                "SONGWEAVER_REQUIRE_PLAYER_LUTE", "false"
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            songweaver_allow_items=os.getenv("SONGWEAVER_ALLOW_ITEMS", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            songweaver_allow_keys=os.getenv("SONGWEAVER_ALLOW_KEYS", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            songweaver_allow_teleport=os.getenv("SONGWEAVER_ALLOW_TELEPORT", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
         )
 
 

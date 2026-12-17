@@ -1387,6 +1387,405 @@ async def test_prompt_coalescing_name_routing_and_latency() -> None:
             await kindroid.aclose()
 
 
+async def test_songweaver_addon() -> None:
+    """Verify Kinthrall_Songweaver addon: multi-provider JSON, inventory gating, !sing broadcast & Kin [SING]."""
+    from http_bridge import format_command_as_line
+    from parser import build_system_prompt
+    from songweaver import (
+        SongweaverEngine,
+        SpellEffect,
+        extract_player_sing_query,
+        get_caster_style,
+    )
+
+    # 1. Trigger & inventory detection helpers
+    assert extract_player_sing_query("!sing Enter Sandman") == "Enter Sandman"
+    assert extract_player_sing_query("/sing Ring of Fire") == "Ring of Fire"
+    assert extract_player_sing_query("♪ Here Comes the Sun") == "Here Comes the Sun"
+    assert extract_player_sing_query("Just talking normally") is None
+
+    assert get_caster_style(["Iron Sword", "Songweaver's Lute"]) == "lute"
+    assert get_caster_style(["Oat Tunic", "Resonance Stone"]) == "resonance"
+    assert get_caster_style(["Iron Sword", "Torch"]) is None
+
+    # 2. Hard safety bounds clamping
+    wild = SpellEffect(
+        effect_type="SPAWN_CRITTER",
+        radius_m=999.0,
+        magnitude=9999.0,
+        target_filter="INVALID",
+        vfx_key="BadVFX",
+        sound_cue="BadSound",
+        extra_param="DragonBoss",
+    ).clamp_and_validate()
+    assert wild.radius_m == 8.0
+    assert wild.magnitude == 120.0
+    assert wild.extra_param == "Goat"
+
+    # 3. Parser [SING: ...] extraction and inventory-gated prompt injection
+    parsed = parse_action_response('Watch this! [CHAT: "Hold onto your hats!"] [SING: "Thunderstruck"]')
+    assert parsed.chat_text == "Hold onto your hats!"
+    assert parsed.sing == "Thunderstruck"
+
+    with tempfile.TemporaryDirectory(prefix="kinthrall_songweaver_") as tmp:
+        tmp_path = Path(tmp)
+        cfg = BridgeConfig(
+            kindroid_api_key="kn_test_key",
+            ipc_dir=tmp_path / "ipc",
+            registry_path=tmp_path / "kin_registry.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            log_dir=tmp_path / "logs",
+            kin_api_cooldown_sec=0.0,
+            songweaver_player_cooldown_sec=0.0,
+            songweaver_kin_cooldown_sec=60.0,
+        )
+        registry = KinRegistry(cfg.registry_path)
+        locations = LocationDirectory(cfg.locations_path)
+        ipc = IPCBridge(cfg.ipc_dir)
+
+        gemini_calls: list[dict[str, Any]] = []
+
+        def _gemini_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            gemini_calls.append(body)
+            prompt_text = body["contents"][0]["parts"][0]["text"]
+            if "recently repeated this exact song" in prompt_text:
+                payload = {
+                    "outcome_kind": "chaotic_backfire",
+                    "narration": "The weave groans at hearing the same tune twice and drops a baffled goat beside Silas.",
+                    "side_effect_note": "A bewildered goat blinks in violet smoke at Silas's boots.",
+                    "effects": [
+                        {
+                            "effect_type": "SPAWN_CRITTER",
+                            "radius_m": 4.0,
+                            "magnitude": 90.0,
+                            "target_filter": "CASTER",
+                            "vfx_key": "SmokePuff",
+                            "sound_cue": "LYRE_CHAOTIC",
+                            "extra_param": "Goat",
+                        }
+                    ],
+                }
+            elif "Enter Sandman" in prompt_text:
+                payload = {
+                    "outcome_kind": "literal_twist",
+                    "narration": "Silas's strings thrum a dark lullaby; nearby raiders slump snoring while silver dust swirls.",
+                    "side_effect_note": "Drowsy silver dust makes everyone yawn and blinks out nearby torches.",
+                    "effects": [
+                        {
+                            "effect_type": "SLEEP",
+                            "radius_m": 15.0,
+                            "magnitude": 85.0,
+                            "target_filter": "HOSTILES",
+                            "vfx_key": "FrostMist",
+                            "sound_cue": "LYRE_MYSTIC",
+                            "extra_param": "",
+                        },
+                        {
+                            "effect_type": "BUFF",
+                            "radius_m": 6.0,
+                            "magnitude": 25.0,
+                            "target_filter": "CASTER",
+                            "vfx_key": "SmokePuff",
+                            "sound_cue": "LYRE_CHAOTIC",
+                            "extra_param": "Drunkenness",
+                        },
+                    ],
+                }
+            else:
+                payload = {
+                    "outcome_kind": "subtle_resonance",
+                    "narration": "Lissa's quiet note wakes the iron latch and warms nearby wounds with soft gold light.",
+                    "side_effect_note": "The hearth stones hum softly in tune with her voice.",
+                    "effects": [
+                        {
+                            "effect_type": "HEAL",
+                            "radius_m": 12.0,
+                            "magnitude": 50.0,
+                            "target_filter": "ALLIES",
+                            "vfx_key": "GoldenGlow",
+                            "sound_cue": "VOICE_RESONANCE",
+                            "extra_param": "",
+                        }
+                    ],
+                }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+            )
+
+        def _kin_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text='[CHAT: "By Crom, what did you just summon?"]')
+
+        kindroid = KindroidClient(
+            api_key=cfg.kindroid_api_key,
+            cooldown_sec=0.0,
+            transport=httpx.MockTransport(_kin_handler),
+        )
+        songweaver = SongweaverEngine(
+            api_key="AIza_fake_test_key",
+            model="gemini-2.5-flash",
+            player_cooldown_sec=0.0,
+            kin_cooldown_sec=60.0,
+            transport=httpx.MockTransport(_gemini_handler),
+        )
+        engine = WorldEngine(
+            config=cfg,
+            registry=registry,
+            locations=locations,
+            kindroid=kindroid,
+            ipc_bridge=ipc,
+            songweaver=songweaver,
+        )
+
+        try:
+            # Register 3 nearby Kins: Charlene (no lute), Ruby (Songweaver's Lute), Lissa (Resonance Stone)
+            for tid, kid, name, inv in (
+                ("T_Charlene", "kin_charlene", "Charlene", ["Mithril Blade", "Bow"]),
+                ("T_Ruby", "kin_ruby", "Ruby", ["Iron Dagger", "Songweaver's Lute"]),
+                ("T_Lissa", "kin_lissa", "Lissa", ["Oat Tunic", "Resonance Stone"]),
+            ):
+                await engine.handle_event(
+                    InboxEvent(
+                        event_type="KIN_REGISTER",
+                        thrall_id=tid,
+                        payload={
+                            "kin_id": kid,
+                            "thrall_name": name,
+                            "pos": {"x": 1000.0, "y": 2000.0, "z": 0.0},
+                            "inventory": inv,
+                            "nearby_players_count": 1,
+                        },
+                    )
+                )
+
+            # Before ADDON_REGISTER, Songweaver is inactive
+            assert not engine.songweaver_addon_active
+            await engine.handle_event(
+                InboxEvent(event_type="ADDON_REGISTER", payload={"addon_id": "songweaver"})
+            )
+            assert engine.songweaver_addon_active
+
+            # Verify prompt gating: Charlene gets NO [SING], Ruby gets Lute [SING], Lissa gets Resonance [SING]
+            charlene = registry.get("T_Charlene")
+            ruby = registry.get("T_Ruby")
+            lissa = registry.get("T_Lissa")
+            assert charlene and ruby and lissa
+
+            p_char = build_system_prompt(charlene, "Hello", location_label="Homestead", songweaver_addon_active=True)
+            p_ruby = build_system_prompt(ruby, "Hello", location_label="Homestead", songweaver_addon_active=True)
+            p_lissa = build_system_prompt(lissa, "Hello", location_label="Homestead", songweaver_addon_active=True)
+            assert "[SING:" not in p_char
+            assert "[SING:" in p_ruby and "Songweaver's Lute" in p_ruby
+            assert "[SING:" in p_lissa and "Resonance Stone" in p_lissa
+
+            # 4. Player !sing Enter Sandman (send duplicate mirror too — must dedup to 1 Gemini call!)
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="T_Charlene",
+                    payload={
+                        "player_name": "Silas",
+                        "message": "!sing Enter Sandman",
+                        "pos": {"x": 1000.0, "y": 2000.0, "z": 0.0},
+                    },
+                )
+            )
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="T_Ruby",
+                    payload={
+                        "player_name": "Silas",
+                        "message": "!sing Enter Sandman",
+                        "pos": {"x": 1000.0, "y": 2000.0, "z": 0.0},
+                    },
+                )
+            )
+            assert len(gemini_calls) == 1
+            # ALL 3 nearby connected Kins must be notified to react!
+            assert engine.pending_prompt_count() == 3
+            assert all(t in engine._pending_by_thrall for t in ("T_Charlene", "T_Ruby", "T_Lissa"))
+            assert "[SPELLSONG EVENT]" in engine._pending_by_thrall["T_Charlene"][0].prompt
+
+            # Verify outbox contains narration + 2 CAST_SPELL commands and formats cleanly as UE5 pipe lines
+            cmds = await ipc.drain_outbox()
+            cast_cmds = [c for c in cmds if c.command_type == "CAST_SPELL"]
+            chat_cmds = [c for c in cmds if c.command_type == "LOCAL_CHAT"]
+            assert len(chat_cmds) == 1 and chat_cmds[0].payload["thrall_name"] == "The Weave"
+            assert len(cast_cmds) == 2
+            assert cast_cmds[0].payload["effect_type"] == "SLEEP"
+            assert cast_cmds[1].payload["effect_type"] == "BUFF"
+            line0 = format_command_as_line(cast_cmds[0])
+            assert line0.startswith("CAST_SPELL|T_Charlene|PLAYER|Silas|SLEEP|15.0|85.0|HOSTILES|FrostMist|LYRE_MYSTIC|")
+
+            # 5. Autonomous Kin casting:
+            # Charlene (NO lute) tries [SING: "Fire"] -> ignored!
+            await engine.apply_action_command(
+                charlene,
+                parse_action_response('[CHAT: "Testing."] [SING: "Ring of Fire"]'),
+            )
+            assert len(gemini_calls) == 1
+
+            # Lissa (Resonance Stone) casts [SING: "Warm stone melody"] -> succeeds and notifies Charlene + Ruby!
+            engine._pending_by_thrall.clear()
+            engine._scheduled_thralls.clear()
+            while not engine._prompt_queue.empty():
+                engine._prompt_queue.get_nowait()
+                engine._prompt_queue.task_done()
+            await ipc.drain_outbox()
+
+            await engine.apply_action_command(
+                lissa,
+                parse_action_response('[CHAT: "Listening."] [SING: "Warm stone melody"]'),
+            )
+            assert len(gemini_calls) == 2
+            lissa_cmds = await ipc.drain_outbox()
+            lissa_casts = [c for c in lissa_cmds if c.command_type == "CAST_SPELL"]
+            assert len(lissa_casts) == 1 and lissa_casts[0].payload["effect_type"] == "HEAL"
+            assert lissa_casts[0].payload["caster_type"] == "THRALL"
+            # Nearby peers Charlene and Ruby notified of Lissa's spell!
+            assert "T_Charlene" in engine._pending_by_thrall
+            assert "T_Ruby" in engine._pending_by_thrall
+
+            # 6. Repeat-song fatigue triggers chaotic backfire on second cast of "Enter Sandman"
+            engine._recent_player_sings.clear()
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="T_Charlene",
+                    payload={
+                        "player_name": "Silas",
+                        "message": "!sing Enter Sandman",
+                        "pos": {"x": 1000.0, "y": 2000.0, "z": 0.0},
+                    },
+                )
+            )
+            assert len(gemini_calls) == 3
+            repeat_cmds = [c for c in await ipc.drain_outbox() if c.command_type == "CAST_SPELL"]
+            assert len(repeat_cmds) == 1
+            assert repeat_cmds[0].payload["effect_type"] == "SPAWN_CRITTER"
+            assert repeat_cmds[0].payload["extra_param"] == "Goat"
+
+            # 7. Offline fallback works when no API key/provider is configured
+            offline = SongweaverEngine(api_key="", player_cooldown_sec=0.0)
+            try:
+                fb = await offline.adjudicate_song(
+                    caster_key="player:silas",
+                    caster_name="Silas",
+                    song_query="Thunderstruck",
+                )
+                assert fb.used_fallback is True
+                assert fb.effects[0].effect_type == "LIGHTNING"
+            finally:
+                await offline.aclose()
+
+            # 8. OpenAI-compatible provider (OpenRouter / Grok / Ollama) with ```json fences + SPAWN_ITEM + UNLOCK_DOOR + TELEPORT_PARTY
+            def _openrouter_handler(request: httpx.Request) -> httpx.Response:
+                assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
+                req_text = request.content.decode("utf-8")
+                if "Song / Melody: Ol' Man River" in req_text:
+                    payload = {
+                        "outcome_kind": "literal_twist",
+                        "narration": "A deep river-chord folds the air, whisking Silas and his companions straight to Noob River.",
+                        "side_effect_note": "Everyone lands ankle-deep in warm river sand with wet boots.",
+                        "effects": [
+                            {
+                                "effect_type": "TELEPORT_PARTY",
+                                "radius_m": 15.0,
+                                "magnitude": 100.0,
+                                "target_filter": "ALLIES",
+                                "vfx_key": "GoldenGlow",
+                                "sound_cue": "HARP_HEAL",
+                                "extra_param": "Noob River",
+                            }
+                        ],
+                    }
+                else:
+                    payload = {
+                        "outcome_kind": "literal_twist",
+                        "narration": "A scorching riff pops every lock nearby and drops a cold jug of ale in the dust.",
+                        "side_effect_note": "Smoke rings drift across the hearth smelling of brimstone and hops.",
+                        "effects": [
+                            {
+                                "effect_type": "UNLOCK_DOOR",
+                                "radius_m": 14.0,
+                                "magnitude": 60.0,
+                                "target_filter": "NEARBY_DOORS",
+                                "vfx_key": "GoldenGlow",
+                                "sound_cue": "LYRE_CHAOTIC",
+                                "extra_param": "",
+                            },
+                            {
+                                "effect_type": "SPAWN_ITEM",
+                                "radius_m": 4.0,
+                                "magnitude": 2.0,
+                                "target_filter": "CASTER",
+                                "vfx_key": "SmokePuff",
+                                "sound_cue": "LYRE_UPBEAT",
+                                "extra_param": "Ale",
+                            },
+                        ],
+                    }
+                fenced = "Here you go!\n```json\n" + json.dumps(payload) + "\n```"
+                return httpx.Response(200, json={"choices": [{"message": {"content": fenced}}]})
+
+            or_eng = SongweaverEngine(
+                provider="openrouter",
+                api_key="sk-or-test-key",
+                model="openrouter/free",
+                player_cooldown_sec=0.0,
+                transport=httpx.MockTransport(_openrouter_handler),
+            )
+            try:
+                ol_res = await or_eng.adjudicate_song(
+                    caster_key="player:silas",
+                    caster_name="Silas",
+                    song_query="Whiskey in the Jar",
+                    known_locations=locations.names,
+                )
+                assert ol_res.used_fallback is False
+                assert ol_res.effects[0].effect_type == "UNLOCK_DOOR"
+                assert ol_res.effects[1].effect_type == "SPAWN_ITEM"
+                assert ol_res.effects[1].extra_param == "Ale"
+                assert ol_res.effects[1].magnitude == 2.0
+
+                # Test end-to-end TELEPORT_PARTY ("Ol' Man River" -> Noob River) via WorldEngine
+                engine.songweaver = or_eng
+                engine._recent_player_sings.clear()
+                await ipc.drain_outbox()
+                await engine.handle_event(
+                    InboxEvent(
+                        event_type="PLAYER_CHAT",
+                        thrall_id="T_Charlene",
+                        payload={
+                            "player_name": "Silas",
+                            "message": "!sing Ol' Man River",
+                            "pos": {"x": 1000.0, "y": 2000.0, "z": 0.0},
+                        },
+                    )
+                )
+                tp_cmds = [c for c in await ipc.drain_outbox() if c.command_type == "CAST_SPELL"]
+                assert len(tp_cmds) == 1
+                assert tp_cmds[0].payload["effect_type"] == "TELEPORT_PARTY"
+                assert tp_cmds[0].payload["extra_param"] == "Noob River"
+                assert tp_cmds[0].payload["dest_pos"]["x"] == 15200.0
+                assert tp_cmds[0].payload["dest_pos"]["y"] == 236500.0
+                # All nearby Kins' registry positions synced immediately to Noob River!
+                assert charlene.current_pos.x == 15200.0
+                assert ruby.current_pos.y == 236500.0
+                assert lissa.current_pos.x == 15200.0
+                tp_line = format_command_as_line(tp_cmds[0])
+                assert tp_line.endswith("|15200.00|236500.00|-19850.00")
+            finally:
+                await or_eng.aclose()
+
+            logger.info("PASS: Songweaver addon (OpenRouter + Gemini, SPAWN_ITEM, UNLOCK_DOOR, TELEPORT_PARTY, inventory gating, !sing broadcast, Kin [SING], repeat fatigue, fallback) verified.")
+        finally:
+            await songweaver.aclose()
+            await kindroid.aclose()
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     await test_kindroid_http_client_retries_and_cooldown()
@@ -1395,6 +1794,7 @@ async def run_all_tests() -> None:
     await test_dedup_relative_move_and_client_local_mode()
     await test_devious_desires_addon()
     await test_prompt_coalescing_name_routing_and_latency()
+    await test_songweaver_addon()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 

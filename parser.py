@@ -9,6 +9,7 @@ from typing import Iterable
 
 from dd_poses import build_dd_prompt_section
 from models import ActionCommand, CombatTargetPolicy, Position, ThrallMode, ThrallRecord
+from songweaver import build_songweaver_prompt_section, get_caster_style
 
 # Matches any [TAG: value] block, supporting quoted strings (with escaped quotes)
 # as well as unquoted values up to the closing bracket.
@@ -222,6 +223,7 @@ def build_system_prompt(
     known_locations: Iterable[str] = (),
     time_of_day: str = "Day",
     dd_addon_active: bool = False,
+    songweaver_addon_active: bool = False,
 ) -> str:
     """Build the full message sent to Kindroid with concise in-world system context.
 
@@ -265,6 +267,12 @@ def build_system_prompt(
             if dd_addon_active
             else ""
         )
+        caster_style = get_caster_style(thrall.inventory) if songweaver_addon_active else None
+        songweaver_tags = (
+            build_songweaver_prompt_section(caster_style)
+            if caster_style is not None
+            else ""
+        )
         landmarks_line = f"Known Landmarks: {loc_sample}\n" if (include_landmarks and loc_sample) else ""
         system_block = (
             "[SYSTEM CONTEXT — CONAN EXILES EXILED LANDS]\n"
@@ -284,6 +292,7 @@ def build_system_prompt(
             "  [USE: ObjectName] (walk to and use an object from NearbyObjects, e.g. [USE: Bed], [USE: Chair], or [USE: Stop] to stop using)\n"
             "  [EMOTE: EmoteName] (standalone, works anywhere: Sit, Sleep, Eat, Drink, Dance, Cheer, Wave, Bow, Salute, Kneel, Laugh, Clap, Sulk, Lean, Pray, Kiss, Lounge, Yawn, HandsOnHips, Stop)\n"
             f"{dd_tags}"
+            f"{songweaver_tags}"
             "  [EQUIP: WeaponTypeOrName]\n"
             "  [TARGET: Hostile | Passive | Clear]\n"
             "Only include tags when you want to speak or take that action.\n"
@@ -366,6 +375,7 @@ def parse_action_response(
     face_expression: str | None = None
     partner_pose: str | None = None
     equip_on_partner: str | None = None
+    sing: str | None = None
 
     for match in _TAG_BLOCK_RE.finditer(raw_text):
         tag = match.group("tag").strip().upper()
@@ -402,6 +412,8 @@ def parse_action_response(
             partner_pose = value
         elif tag in ("EQUIP_ON", "EQUIP_PARTNER", "PUT_ON", "RESTRAIN"):
             equip_on_partner = value
+        elif tag in ("SING", "SONG", "SONGWEAVE", "SPELLSONG"):
+            sing = value
 
     # Strip every [TAG: ...] block cleanly from spoken prose
     stripped_prose = _TAG_BLOCK_RE.sub("", raw_text)
@@ -428,5 +440,6 @@ def parse_action_response(
         face_expression=face_expression,
         partner_pose=partner_pose,
         equip_on_partner=equip_on_partner,
+        sing=sing,
         raw_response=raw_text,
     )

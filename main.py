@@ -132,6 +132,7 @@ async def run_service(config: BridgeConfig) -> None:
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+        await engine.songweaver.aclose()
         await kindroid.aclose()
         registry.save()
         logger.info(

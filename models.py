@@ -124,6 +124,7 @@ class ActionCommand(BaseModel):
     face_expression: str | None = None
     partner_pose: str | None = None
     equip_on_partner: str | None = None
+    sing: str | None = None
     raw_response: str = ""
 
 
@@ -139,6 +140,7 @@ InboxEventType = Literal[
     "PLAYER_CLIENT_OFFLINE",
     "ADDON_REGISTER",
     "POSE_EVENT",
+    "SPELL_EVENT",
 ]
 
 
@@ -162,6 +164,7 @@ OutboxCommandType = Literal[
     "PLAY_EMOTE",
     "PLAY_POSE",
     "PLAY_PARTNER_POSE",
+    "CAST_SPELL",
     "CLIENT_KINDROID_REQUEST",
 ]
 
