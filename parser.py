@@ -267,7 +267,11 @@ def build_system_prompt(
             if dd_addon_active
             else ""
         )
-        caster_style = get_caster_style(thrall.inventory) if songweaver_addon_active else None
+        caster_style = (
+            get_caster_style((thrall.equipped_weapon, *thrall.inventory))
+            if songweaver_addon_active
+            else None
+        )
         songweaver_tags = (
             build_songweaver_prompt_section(caster_style)
             if caster_style is not None

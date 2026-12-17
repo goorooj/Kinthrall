@@ -111,19 +111,21 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
     if ctype == "CAST_SPELL":
         pos = p.get("pos") or {}
         dpos = p.get("dest_pos") or {}
+        # Never emit empty pipe segments ("||") because UE5 ParseIntoArray
+        # defaults to CullEmptyStrings=true, which would shift CasterPos/DestPos!
         return "|".join(
             [
                 "CAST_SPELL",
-                tid,
-                _clean_field(p.get("caster_type", "PLAYER")),
-                _clean_field(p.get("caster_name", "")),
-                _clean_field(p.get("effect_type", "VFX_ONLY")),
+                tid or "PLAYER",
+                _clean_field(p.get("caster_type", "PLAYER")) or "PLAYER",
+                _clean_field(p.get("caster_name", "")) or "Unknown",
+                _clean_field(p.get("effect_type", "VFX_ONLY")) or "VFX_ONLY",
                 f"{float(p.get('radius_m', 12.0)):.1f}",
                 f"{float(p.get('magnitude', 50.0)):.1f}",
-                _clean_field(p.get("target_filter", "ALL")),
-                _clean_field(p.get("vfx_key", "Sparks")),
-                _clean_field(p.get("sound_cue", "LYRE_MYSTIC")),
-                _clean_field(p.get("extra_param", "")),
+                _clean_field(p.get("target_filter", "ALL")) or "ALL",
+                _clean_field(p.get("vfx_key", "Sparks")) or "Sparks",
+                _clean_field(p.get("sound_cue", "LYRE_MYSTIC")) or "LYRE_MYSTIC",
+                _clean_field(p.get("extra_param", "")) or "NONE",
                 f"{float(pos.get('x', 0.0)):.2f}",
                 f"{float(pos.get('y', 0.0)):.2f}",
                 f"{float(pos.get('z', 0.0)):.2f}",

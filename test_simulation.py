@@ -1617,7 +1617,13 @@ async def test_songweaver_addon() -> None:
             assert cast_cmds[0].payload["effect_type"] == "SLEEP"
             assert cast_cmds[1].payload["effect_type"] == "BUFF"
             line0 = format_command_as_line(cast_cmds[0])
-            assert line0.startswith("CAST_SPELL|T_Charlene|PLAYER|Silas|SLEEP|15.0|85.0|HOSTILES|FrostMist|LYRE_MYSTIC|")
+            assert line0.startswith("CAST_SPELL|T_Charlene|PLAYER|Silas|SLEEP|15.0|85.0|HOSTILES|FrostMist|LYRE_MYSTIC|NONE|")
+            assert "||" not in line0 and len(line0.split("|")) == 17
+
+            # Verify _extract_json_object tolerates trailing JSON / Extra data from OpenRouter free models
+            from songweaver import _extract_json_object
+            dup_json = json.dumps({"outcome_kind": "literal_twist", "narration": "Flame!", "effects": []}) + "\n" + json.dumps({"extra": True})
+            assert _extract_json_object(dup_json)["outcome_kind"] == "literal_twist"
 
             # 5. Autonomous Kin casting:
             # Charlene (NO lute) tries [SING: "Fire"] -> ignored!

@@ -1849,11 +1849,11 @@ class WorldEngine:
                         )
                     )
 
-        # Songweaver autonomous Kin casting ([SING: ...]) — requires Lute or Resonance Stone in backpack!
+        # Songweaver autonomous Kin casting ([SING: ...]) — requires Lute or Resonance Stone equipped or in backpack!
         kin_spell_outcome: SpellOutcome | None = None
         if self.songweaver_addon_active and action.sing:
             raw_song = action.sing.strip()
-            caster_style = get_caster_style(thrall.inventory)
+            caster_style = get_caster_style((thrall.equipped_weapon, *thrall.inventory))
             if not raw_song:
                 pass
             elif caster_style is None:

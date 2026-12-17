@@ -56,14 +56,19 @@ LUTE_KEYWORDS: tuple[str, ...] = (
     "songweavers lute",
     "songweaver lute",
     "lute",
+    "laute",
     "lyre",
+    "leier",
     "harp",
+    "harfe",
     "fiddle",
     "flute",
+    "flöte",
 )
 
 RESONANCE_KEYWORDS: tuple[str, ...] = (
     "resonance stone",
+    "resonanzstein",
     "voice charm",
     "singing stone",
     "resonator stone",
@@ -608,22 +613,46 @@ def _build_songweaver_prompt(
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Robustly extract a JSON object from an LLM reply (handles ```json fences & chatter)."""
+    """Robustly extract the first JSON object from an LLM reply.
+
+    Handles ```json fences, leading/trailing chatter, and models that emit
+    a second JSON object or extra braces after the primary response (which
+    otherwise triggers ``json.JSONDecodeError: Extra data``).
+    """
     text = raw_text.strip()
     if not text:
         raise ValueError("Empty LLM response")
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    if fence:
-        text = fence.group(1).strip()
-    else:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            text = text[start : end + 1]
-    parsed = json.loads(text)
-    if not isinstance(parsed, dict):
-        raise ValueError("Expected top-level JSON object")
-    return parsed
+    candidates = [fence.group(1).strip(), text] if fence else [text]
+    decoder = json.JSONDecoder()
+    last_err: Exception | None = None
+    for candidate in candidates:
+        pos = 0
+        while True:
+            start = candidate.find("{", pos)
+            if start == -1:
+                break
+            try:
+                parsed, _ = decoder.raw_decode(candidate, start)
+            except json.JSONDecodeError as exc:
+                last_err = exc
+                pos = start + 1
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+            pos = start + 1
+    if last_err is not None:
+        raise last_err
+    raise ValueError("Expected top-level JSON object")
+
+
+def _format_effects_summary(effects: tuple[SpellEffect, ...]) -> str:
+    """Compact human-readable summary of rolled UE5 effects for bridge logs."""
+    parts = []
+    for eff in effects:
+        extra = f", extra={eff.extra_param}" if eff.extra_param else ""
+        parts.append(f"{eff.effect_type}(vfx={eff.vfx_key}, snd={eff.sound_cue}, r={eff.radius_m:.0f}m{extra})")
+    return "; ".join(parts) if parts else "none"
 
 
 # ---------------------------------------------------------------------------
@@ -1005,7 +1034,7 @@ class SongweaverEngine:
                 known_locations=locs_list,
             )
             logger.info(
-                "Songweaver (%s/%s) resolved %r for %s in %.2fs -> %s (%d effect(s))",
+                "Songweaver (%s/%s) resolved %r for %s in %.2fs -> %s (%d effect(s): %s)",
                 self.provider,
                 self.model,
                 clean_song,
@@ -1013,6 +1042,7 @@ class SongweaverEngine:
                 time.monotonic() - t0,
                 outcome.outcome_kind,
                 len(outcome.effects),
+                _format_effects_summary(outcome.effects),
             )
             return outcome
         except Exception as exc:
@@ -1022,7 +1052,7 @@ class SongweaverEngine:
                 clean_song,
                 exc,
             )
-            return _fallback_adjudicate(
+            fb_outcome = _fallback_adjudicate(
                 caster_name=caster_name,
                 song_query=clean_song,
                 caster_style=caster_style,
@@ -1032,6 +1062,15 @@ class SongweaverEngine:
                 allow_keys=self.allow_keys,
                 allow_teleport=self.allow_teleport,
             )
+            logger.info(
+                "Songweaver (fallback) resolved %r for %s -> %s (%d effect(s): %s)",
+                clean_song,
+                caster_name,
+                fb_outcome.outcome_kind,
+                len(fb_outcome.effects),
+                _format_effects_summary(fb_outcome.effects),
+            )
+            return fb_outcome
 
     async def _call_gemini(
         self, prompt: str, *, caster_style: Literal["lute", "resonance"]
