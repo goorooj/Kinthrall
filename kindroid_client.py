@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from dataclasses import dataclass
 import logging
 import time
 from typing import Any
@@ -10,6 +12,18 @@ from typing import Any
 import httpx
 
 logger = logging.getLogger("conan_kindroid_bridge.kindroid_client")
+
+
+@dataclass(slots=True)
+class CallTiming:
+    """Measured latency breakdown for a single Kindroid API call."""
+
+    queue_wait_sec: float
+    cooldown_sec: float
+    api_sec: float
+    total_sec: float
+    reply_chars: int
+    completed_ts: float
 
 
 class KindroidAPIError(RuntimeError):
@@ -64,6 +78,41 @@ class KindroidClient:
         )
         self._kin_locks: dict[str, asyncio.Lock] = {}
         self._last_call_monotonic: dict[str, float] = {}
+        self.last_timing_by_kin: dict[str, CallTiming] = {}
+        self._timing_history: dict[str, deque[CallTiming]] = {}
+
+    def _record_timing(self, kin_id: str, timing: CallTiming) -> None:
+        self.last_timing_by_kin[kin_id] = timing
+        hist = self._timing_history.get(kin_id)
+        if hist is None:
+            hist = deque(maxlen=25)
+            self._timing_history[kin_id] = hist
+        hist.append(timing)
+
+    def get_latency_summary(
+        self, kin_names: dict[str, str] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """Return rolling per-Kin Kindroid API latency stats (seconds)."""
+        summary: dict[str, dict[str, Any]] = {}
+        for kin_id, hist in self._timing_history.items():
+            if not hist:
+                continue
+            api_vals = [t.api_sec for t in hist]
+            tot_vals = [t.total_sec for t in hist]
+            last = hist[-1]
+            label = (kin_names or {}).get(kin_id) or kin_id
+            summary[label] = {
+                "kin_id": kin_id,
+                "calls": len(hist),
+                "last_api_sec": round(last.api_sec, 2),
+                "avg_api_sec": round(sum(api_vals) / len(api_vals), 2),
+                "min_api_sec": round(min(api_vals), 2),
+                "max_api_sec": round(max(api_vals), 2),
+                "last_total_sec": round(last.total_sec, 2),
+                "avg_total_sec": round(sum(tot_vals) / len(tot_vals), 2),
+                "last_reply_chars": last.reply_chars,
+            }
+        return summary
 
     def _get_lock(self, kin_id: str) -> asyncio.Lock:
         lock = self._kin_locks.get(kin_id)
@@ -125,10 +174,28 @@ class KindroidClient:
         }
 
         lock = self._get_lock(kin_id)
+        t_enter = time.monotonic()
         async with lock:
+            t_locked = time.monotonic()
+            queue_wait_sec = t_locked - t_enter
             await self._enforce_cooldown(kin_id)
+            t_api_start = time.monotonic()
+            cooldown_sec = t_api_start - t_locked
             try:
-                return await self._post_with_retries(kin_id, headers, payload)
+                reply = await self._post_with_retries(kin_id, headers, payload)
+                t_done = time.monotonic()
+                self._record_timing(
+                    kin_id,
+                    CallTiming(
+                        queue_wait_sec=queue_wait_sec,
+                        cooldown_sec=cooldown_sec,
+                        api_sec=t_done - t_api_start,
+                        total_sec=t_done - t_enter,
+                        reply_chars=len(reply),
+                        completed_ts=time.time(),
+                    ),
+                )
+                return reply
             finally:
                 # Stamp completion/attempt time so back-to-back calls respect cooldown
                 self._last_call_monotonic[kin_id] = time.monotonic()

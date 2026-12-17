@@ -34,12 +34,13 @@ class BridgeConfig:
 
     # Kin-to-Kin proximity chat & anti-loop guardrails
     kin_chat_radius_units: float = 3000.0
-    kin_chat_max_turns: int = 5
+    kin_chat_max_turns: int = 2
     kin_chat_cooldown_sec: float = 300.0
     human_chat_reset_window_sec: float = 120.0
+    name_directed_chat: bool = True
 
     # Kindroid API pacing & IPC watcher fallback interval
-    kin_api_cooldown_sec: float = 6.0
+    kin_api_cooldown_sec: float = 2.0
     ipc_poll_interval_sec: float = 0.5
 
     # Optional localhost HTTP bridge (used by UE5 Start Http Request)
@@ -82,12 +83,14 @@ class BridgeConfig:
                 os.getenv("TRAVEL_SPEED_UNITS_PER_SEC", "450.0")
             ),
             kin_chat_radius_units=float(os.getenv("KIN_CHAT_RADIUS_UNITS", "3000.0")),
-            kin_chat_max_turns=int(os.getenv("KIN_CHAT_MAX_TURNS", "5")),
+            kin_chat_max_turns=int(os.getenv("KIN_CHAT_MAX_TURNS", "2")),
             kin_chat_cooldown_sec=float(os.getenv("KIN_CHAT_COOLDOWN_SEC", "300.0")),
             human_chat_reset_window_sec=float(
                 os.getenv("HUMAN_CHAT_RESET_WINDOW_SEC", "120.0")
             ),
-            kin_api_cooldown_sec=float(os.getenv("KIN_API_COOLDOWN_SEC", "6.0")),
+            name_directed_chat=os.getenv("NAME_DIRECTED_CHAT", "true").strip().lower()
+            in ("1", "true", "yes", "on"),
+            kin_api_cooldown_sec=float(os.getenv("KIN_API_COOLDOWN_SEC", "2.0")),
             ipc_poll_interval_sec=float(os.getenv("IPC_POLL_INTERVAL_SEC", "0.5")),
             http_bridge_enabled=os.getenv("HTTP_BRIDGE_ENABLED", "true").strip().lower()
             in ("1", "true", "yes", "on"),

@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
 
@@ -37,6 +38,7 @@ class PromptJob:
     thrall_id: str
     prompt: str
     source: str = "event"
+    enqueued_mono: float = field(default_factory=time.monotonic)
 
 
 def current_time_of_day(now: datetime | None = None) -> str:
@@ -80,7 +82,10 @@ class WorldEngine:
         self.key_vault = key_vault
         self._clock = clock
 
-        self._prompt_queue: asyncio.Queue[PromptJob] = asyncio.Queue()
+        self._prompt_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._pending_by_thrall: dict[str, list[PromptJob]] = {}
+        self._scheduled_thralls: set[str] = set()
+        self._thrall_locks: dict[str, asyncio.Lock] = {}
         self._in_flight_tasks: set[asyncio.Task[Any]] = set()
         self._online_owners: set[str] = set()
         self._addons_path = config.registry_path.parent / "active_addons.json"
@@ -132,6 +137,15 @@ class WorldEngine:
     # Prompt queuing & execution
     # ------------------------------------------------------------------
 
+    def pending_prompt_count(self) -> int:
+        """Total number of queued (not yet dispatched) prompts across all Kins."""
+        return sum(len(v) for v in self._pending_by_thrall.values())
+
+    def get_latency_summary(self) -> dict[str, dict[str, Any]]:
+        """Return rolling Kindroid reply-time stats keyed by thrall name."""
+        kin_names = {rec.kin_id: rec.thrall_name for rec in self.registry.all()}
+        return self.kindroid.get_latency_summary(kin_names)
+
     def enqueue_prompt(
         self,
         thrall_id: str,
@@ -139,13 +153,47 @@ class WorldEngine:
         *,
         source: str = "event",
     ) -> None:
-        """Enqueue an awareness/dialogue prompt for background Kindroid dispatch."""
-        self._prompt_queue.put_nowait(
-            PromptJob(thrall_id=thrall_id, prompt=prompt, source=source)
-        )
+        """Enqueue a prompt for per-Kin coalesced background Kindroid dispatch."""
+        bucket = self._pending_by_thrall.setdefault(thrall_id, [])
+        bucket.append(PromptJob(thrall_id=thrall_id, prompt=prompt, source=source))
+        if thrall_id not in self._scheduled_thralls:
+            self._scheduled_thralls.add(thrall_id)
+            self._prompt_queue.put_nowait(thrall_id)
 
-    async def process_prompt_job(self, job: PromptJob) -> ActionCommand | None:
-        """Build system context, call Kindroid (or delegate to client), parse tags & route output."""
+    def _pop_coalesced_job(self, thrall_id: str) -> tuple[PromptJob, int] | None:
+        """Merge all pending prompts for *thrall_id* into one chronological turn."""
+        jobs = self._pending_by_thrall.pop(thrall_id, [])
+        if not jobs:
+            return None
+        if len(jobs) == 1:
+            return jobs[0], 1
+
+        # Drop redundant idle heartbeats whenever a real event arrived in the same window
+        non_hb = [j for j in jobs if j.source != "heartbeat"]
+        effective = non_hb if non_hb else [jobs[-1]]
+
+        # Preserve exact chronological arrival order while skipping identical consecutive lines
+        merged_lines: list[str] = []
+        sources: list[str] = []
+        for j in effective:
+            text = j.prompt.strip()
+            if text and (not merged_lines or merged_lines[-1] != text):
+                merged_lines.append(text)
+            if j.source not in sources:
+                sources.append(j.source)
+
+        merged_job = PromptJob(
+            thrall_id=thrall_id,
+            prompt="\n".join(merged_lines),
+            source="+".join(sources),
+            enqueued_mono=effective[0].enqueued_mono,
+        )
+        return merged_job, len(jobs)
+
+    async def process_prompt_job(
+        self, job: PromptJob, *, merged_count: int = 1
+    ) -> ActionCommand | None:
+        """Build fresh system context, call Kindroid (or delegate to client), parse tags & route output."""
         thrall = self.registry.get(job.thrall_id)
         if thrall is None:
             logger.debug("Ignoring prompt for unregistered thrall_id=%s", job.thrall_id)
@@ -195,8 +243,9 @@ class WorldEngine:
             )
             await self.ipc_bridge.write_commands([req_cmd])
             logger.info(
-                "Delegated %s prompt to CLIENT_LOCAL owner=%r for %s (thrall_id=%s, kin_id=%s)",
+                "Delegated %s prompt (merged=%d) to CLIENT_LOCAL owner=%r for %s (thrall_id=%s, kin_id=%s)",
                 job.source,
+                merged_count,
                 thrall.owner_steam_id,
                 thrall.thrall_name,
                 thrall.thrall_id,
@@ -204,9 +253,11 @@ class WorldEngine:
             )
             return None
 
+        pre_queue_wait = max(0.0, time.monotonic() - job.enqueued_mono)
         logger.info(
-            "Dispatching %s prompt to %s (thrall_id=%s, kin_id=%s)",
+            "Dispatching %s prompt%s to %s (thrall_id=%s, kin_id=%s)",
             job.source,
+            f" (merged={merged_count})" if merged_count > 1 else "",
             thrall.thrall_name,
             thrall.thrall_id,
             thrall.kin_id,
@@ -220,15 +271,17 @@ class WorldEngine:
                 default=self.kindroid.api_key,
             )
 
+        t_call_start = time.monotonic()
         try:
             raw_reply = await self.kindroid.send_message(
                 thrall.kin_id, full_message, api_key=effective_api_key
             )
         except KindroidAPIError as exc:
             logger.error(
-                "Kindroid call failed for %s (%s): %s",
+                "Kindroid call failed for %s (%s) after %.2fs: %s",
                 thrall.thrall_name,
                 thrall.thrall_id,
+                time.monotonic() - t_call_start,
                 exc,
             )
             return None
@@ -240,22 +293,40 @@ class WorldEngine:
             )
             return None
 
+        call_elapsed = time.monotonic() - t_call_start
+        timing = self.kindroid.last_timing_by_kin.get(thrall.kin_id)
+        api_sec = timing.api_sec if timing is not None else call_elapsed
+        cooldown_sec = timing.cooldown_sec if timing is not None else 0.0
+        lock_wait_sec = timing.queue_wait_sec if timing is not None else 0.0
+        total_queue_sec = pre_queue_wait + lock_wait_sec
+        total_sec = pre_queue_wait + call_elapsed
+        logger.info(
+            "Kindroid reply for %s in %.2fs (api=%.2fs, queue=%.2fs, cooldown=%.2fs, merged=%d, chars=%d)",
+            thrall.thrall_name,
+            total_sec,
+            api_sec,
+            total_queue_sec,
+            cooldown_sec,
+            merged_count,
+            len(raw_reply),
+        )
+
         action = parse_action_response(raw_reply)
         await self.apply_action_command(thrall, action)
         return action
 
     async def prompt_dispatcher_loop(self) -> None:
-        """Consume queued prompts and dispatch them concurrently (serialized per Kin)."""
+        """Consume ready Kin IDs and run one coalescing worker per Kin concurrently."""
         logger.info("Prompt dispatcher loop started.")
         while not self._stop_event.is_set():
             try:
-                job = await asyncio.wait_for(self._prompt_queue.get(), timeout=0.5)
+                thrall_id = await asyncio.wait_for(self._prompt_queue.get(), timeout=0.5)
             except asyncio.TimeoutError:
                 continue
 
             task = asyncio.create_task(
-                self._run_job_wrapper(job),
-                name=f"prompt-{job.thrall_id}-{job.source}",
+                self._run_thrall_worker(thrall_id),
+                name=f"prompt-worker-{thrall_id}",
             )
             self._in_flight_tasks.add(task)
             task.add_done_callback(self._in_flight_tasks.discard)
@@ -268,11 +339,25 @@ class WorldEngine:
             )
             await asyncio.gather(*list(self._in_flight_tasks), return_exceptions=True)
 
-    async def _run_job_wrapper(self, job: PromptJob) -> None:
+    async def _run_thrall_worker(self, thrall_id: str) -> None:
+        """Process coalesced prompt batches for a single Kin sequentially until idle."""
+        lock = self._thrall_locks.setdefault(thrall_id, asyncio.Lock())
         try:
-            await self.process_prompt_job(job)
+            async with lock:
+                while not self._stop_event.is_set():
+                    batch = self._pop_coalesced_job(thrall_id)
+                    if batch is None:
+                        break
+                    job, merged_count = batch
+                    await self.process_prompt_job(job, merged_count=merged_count)
         finally:
             self._prompt_queue.task_done()
+            self._scheduled_thralls.discard(thrall_id)
+            # Close race window if a new prompt arrived right as the worker exited
+            if self._pending_by_thrall.get(thrall_id) and not self._stop_event.is_set():
+                if thrall_id not in self._scheduled_thralls:
+                    self._scheduled_thralls.add(thrall_id)
+                    self._prompt_queue.put_nowait(thrall_id)
 
     async def drain_prompts(self, *, max_cycles: int = 50) -> int:
         """Process all currently queued (and transitively triggered) prompts synchronously.
@@ -281,12 +366,19 @@ class WorldEngine:
         """
         processed = 0
         while not self._prompt_queue.empty() and processed < max_cycles:
-            job = self._prompt_queue.get_nowait()
+            thrall_id = self._prompt_queue.get_nowait()
             try:
-                await self.process_prompt_job(job)
-                processed += 1
+                batch = self._pop_coalesced_job(thrall_id)
+                if batch is not None:
+                    job, merged_count = batch
+                    await self.process_prompt_job(job, merged_count=merged_count)
+                    processed += 1
             finally:
                 self._prompt_queue.task_done()
+                self._scheduled_thralls.discard(thrall_id)
+                if self._pending_by_thrall.get(thrall_id):
+                    self._scheduled_thralls.add(thrall_id)
+                    self._prompt_queue.put_nowait(thrall_id)
         return processed
 
     # ------------------------------------------------------------------
@@ -622,6 +714,73 @@ class WorldEngine:
                 thrall.equipped_weapon,
             )
 
+    @staticmethod
+    def _select_name_directed_recipients(
+        recipients: list[ThrallRecord],
+        message: str,
+        *,
+        direct_address_only: bool = False,
+    ) -> list[ThrallRecord]:
+        """Narrow multi-Kin ``PLAYER_CHAT`` when the player clearly addresses one Kin by name.
+
+        1. Direct opening address (e.g. ``"Ashley, hug Clara"`` or ``"Hey Clara: ..."``):
+           routes to the directly addressed Kin first unless multiple Kins are jointly
+           addressed at the opening (e.g. ``"Ashley and Clara, ..."``).
+        2. Single-name mention anywhere in the sentence (only when *direct_address_only*
+           is False, e.g. ``"Can Ashley kneel?"``): routes only to that named Kin.
+        3. Otherwise returns *recipients* unchanged so group chat still reaches everyone.
+        """
+        if len(recipients) <= 1 or not message:
+            return recipients
+
+        def _name_tokens(rec: ThrallRecord) -> list[str]:
+            full = rec.thrall_name.strip()
+            if not full:
+                return []
+            tokens = [full]
+            first = full.split()[0]
+            if len(first) >= 3 and first.lower() != full.lower():
+                tokens.append(first)
+            return tokens
+
+        # 1. Check direct opening address (e.g. "Ashley, ...", "Hey Ashley ...")
+        prefix_re = r"^\s*(?:(?:hey|hi|hello|yo|ok|okay|please|bitte|hallo|du|sag\s+mal)\b[\s,!.:-]*)*"
+        direct_hits: list[ThrallRecord] = []
+        joint_address = False
+        for rec in recipients:
+            for tok in _name_tokens(rec):
+                m = re.match(
+                    prefix_re + re.escape(tok) + r"(?:\b(?=[\s,:!?\-]|$))",
+                    message,
+                    flags=re.IGNORECASE,
+                )
+                if m:
+                    tail = message[m.end() :]
+                    # Detect joint opening like "Ashley and Clara, ..." / "Ashley & Clara" / "Ashley und Clara"
+                    if re.match(r"^\s*(?:and|und|&)\s+", tail, flags=re.IGNORECASE):
+                        joint_address = True
+                    direct_hits.append(rec)
+                    break
+
+        if len(direct_hits) == 1 and not joint_address:
+            return direct_hits
+
+        if direct_address_only or joint_address:
+            return recipients
+
+        # 2. Check whole-word mention anywhere in message (broadcast multi-Kin chat only)
+        mentioned: list[ThrallRecord] = []
+        for rec in recipients:
+            for tok in _name_tokens(rec):
+                if re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", message, flags=re.IGNORECASE):
+                    mentioned.append(rec)
+                    break
+
+        if len(mentioned) == 1:
+            return mentioned
+
+        return recipients
+
     def _handle_player_chat(self, event: InboxEvent, now: float) -> None:
         p = event.payload
         player_name = str(p.get("player_name", "Exile"))
@@ -653,6 +812,49 @@ class WorldEngine:
                 explicit_id,
             )
             return
+
+        if self.config.name_directed_chat:
+            if explicit_id and len(recipients) == 1:
+                target = recipients[0]
+                nearby_peers = self.registry.find_nearby(
+                    target.current_pos,
+                    self.config.kin_chat_radius_units,
+                    exclude_thrall_id=target.thrall_id,
+                    only_online=True,
+                )
+                if nearby_peers:
+                    cohort = [target] + [peer for peer, _ in nearby_peers]
+                    selected = self._select_name_directed_recipients(
+                        cohort, message, direct_address_only=True
+                    )
+                    if target not in selected:
+                        # Still keep target's metadata fresh, just don't talk over the addressed Kin
+                        if "inventory" in p:
+                            target.inventory = self._parse_inventory_items(p["inventory"])
+                        if "equipped_weapon" in p and p["equipped_weapon"]:
+                            target.equipped_weapon = str(p["equipped_weapon"])
+                        if "thrall_name" in p and p["thrall_name"]:
+                            target.thrall_name = str(p["thrall_name"]).strip()
+                        target.last_chat_player_name = player_name
+                        self.registry.save()
+                        logger.info(
+                            "Name-directed PLAYER_CHAT from %r addressed %s (deferred %s)",
+                            player_name,
+                            ", ".join(r.thrall_name for r in selected),
+                            target.thrall_name,
+                        )
+                        return
+            elif len(recipients) > 1:
+                selected = self._select_name_directed_recipients(recipients, message)
+                if len(selected) < len(recipients):
+                    skipped = [r.thrall_name for r in recipients if r not in selected]
+                    logger.info(
+                        "Name-directed PLAYER_CHAT from %r -> %s (deferred %s)",
+                        player_name,
+                        ", ".join(r.thrall_name for r in selected),
+                        ", ".join(skipped),
+                    )
+                    recipients = selected
 
         for thrall in recipients:
             if not thrall.is_online:
@@ -1452,40 +1654,17 @@ class WorldEngine:
         partner: ThrallRecord,
         item_name: str,
     ) -> bool:
-        """Inform *partner* Kin that *initiator* equipped an item/restraint on them (anti-loop gated)."""
-        now = self._clock()
-        cooldown_until = max(
-            initiator.conversation_cooldown_until.get(partner.thrall_id, 0.0),
-            partner.conversation_cooldown_until.get(initiator.thrall_id, 0.0),
-        )
-        if cooldown_until > 0.0 and now >= cooldown_until:
-            self._reset_pair_state(initiator, partner)
-            cooldown_until = 0.0
-
-        current_turns = max(
-            initiator.conversation_turns.get(partner.thrall_id, 0),
-            partner.conversation_turns.get(initiator.thrall_id, 0),
-        )
-        if current_turns >= self.config.kin_chat_max_turns:
-            return False
-
-        next_turns = current_turns + 1
-        initiator.conversation_turns[partner.thrall_id] = next_turns
-        partner.conversation_turns[initiator.thrall_id] = next_turns
-        self.registry.save()
-
+        """Inform *partner* Kin that *initiator* physically equipped an item/restraint onto them."""
         prompt = (
             f'[World Action]: {initiator.thrall_name} took "{item_name}" from their inventory '
             "and fastened/equipped it onto you! React in character."
         )
         self.enqueue_prompt(partner.thrall_id, prompt, source="kin_partner_equip")
         logger.info(
-            "Notified partner Kin %s <- %s of equipped item %r (turn=%d/%d)",
+            "Notified partner Kin %s <- %s of equipped item %r",
             partner.thrall_name,
             initiator.thrall_name,
             item_name,
-            next_turns,
-            self.config.kin_chat_max_turns,
         )
         return True
 

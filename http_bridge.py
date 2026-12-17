@@ -299,6 +299,8 @@ class LocalHTTPBridge:
                     "status": "ok",
                     "registered_kins": len(self.engine.registry),
                     "active_addons": sorted(self.engine.active_addons),
+                    "pending_prompts": self.engine.pending_prompt_count(),
+                    "latency_stats": self.engine.get_latency_summary(),
                 }
             )
             await self._send_response(writer, 200, "OK", "application/json", payload)

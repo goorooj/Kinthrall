@@ -1242,6 +1242,151 @@ async def test_devious_desires_addon() -> None:
             await kindroid.aclose()
 
 
+async def test_prompt_coalescing_name_routing_and_latency() -> None:
+    """Verify per-Kin prompt coalescing, fresh state build, name-directed PLAYER_CHAT, and latency stats."""
+    with tempfile.TemporaryDirectory(prefix="conan_bridge_coal_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        cfg = BridgeConfig(
+            kindroid_api_key="kn_test_key",
+            ipc_dir=tmp / "ipc",
+            registry_path=tmp / "kin_registry.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            log_dir=tmp / "logs",
+            kin_chat_max_turns=2,
+            kin_api_cooldown_sec=0.0,
+            name_directed_chat=True,
+        )
+        registry = KinRegistry(cfg.registry_path)
+        locations = LocationDirectory(cfg.locations_path)
+        ipc = IPCBridge(cfg.ipc_dir)
+
+        received: list[tuple[str, str]] = []
+
+        def http_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            received.append((body["ai_id"], body["message"]))
+            return httpx.Response(200, json={"reply": '[CHAT: "Understood."]'})
+
+        kindroid = KindroidClient(
+            api_key="kn_test_key",
+            cooldown_sec=0.0,
+            transport=httpx.MockTransport(http_handler),
+        )
+        engine = WorldEngine(cfg, registry, locations, kindroid, ipc)
+        try:
+            # Register Ashley and Clara right next to each other
+            for tid, name, kid, x in (
+                ("Thrall_Ashley", "Ashley", "kin_ashley", 1000.0),
+                ("Thrall_Clara", "Clara", "kin_clara", 1100.0),
+            ):
+                await engine.handle_event(
+                    InboxEvent(
+                        event_type="KIN_REGISTER",
+                        thrall_id=tid,
+                        payload={
+                            "thrall_name": name,
+                            "kin_id": kid,
+                            "pos": {"x": x, "y": 2000.0, "z": 0.0},
+                            "nearby_players_count": 1,
+                        },
+                    )
+                )
+
+            # 1. Coalescing: 3 queued prompts (including a redundant heartbeat) merge into 1 chronological call
+            engine.enqueue_prompt("Thrall_Ashley", "[Idle heartbeat]", source="heartbeat")
+            engine.enqueue_prompt("Thrall_Ashley", '[World Event]: Pose stopped.', source="pose_feedback")
+            engine.enqueue_prompt("Thrall_Ashley", '[Local player Daddy says]: "Test one"', source="player_chat")
+            assert engine.pending_prompt_count() == 3
+
+            # Mutate Ashley's state AFTER enqueueing to verify fresh system_block snapshot
+            ashley = registry.get("Thrall_Ashley")
+            assert ashley is not None
+            ashley.equipped_weapon = "Star Metal Great Sword"
+
+            await engine.drain_prompts(max_cycles=1)
+            assert len(received) == 1
+            kin_id, msg = received[0]
+            assert kin_id == "kin_ashley"
+            assert "[Idle heartbeat]" not in msg
+            assert "[World Event]: Pose stopped." in msg
+            assert 'Test one' in msg
+            assert msg.index("Pose stopped.") < msg.index("Test one")
+            assert "Weapon=Star Metal Great Sword" in msg
+
+            # Drain Clara's kin_chat reaction and reset
+            await engine.drain_prompts(max_cycles=10)
+            received.clear()
+
+            # 2. Latency summary must record real CallTiming for Ashley (and Clara)
+            stats = engine.get_latency_summary()
+            assert "Ashley" in stats
+            assert stats["Ashley"]["calls"] >= 1
+            assert stats["Ashley"]["last_api_sec"] >= 0.0
+            assert stats["Ashley"]["last_reply_chars"] == len('[CHAT: "Understood."]')
+
+            # 3. Name-directed PLAYER_CHAT (broadcast): "Ashley, hug Clara" -> only Ashley first!
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    payload={
+                        "player_name": "Daddy",
+                        "message": "Ashley, hug Clara",
+                        "pos": {"x": 1050.0, "y": 2000.0, "z": 0.0},
+                    },
+                )
+            )
+            assert engine.pending_prompt_count() == 1
+            assert "Thrall_Ashley" in engine._pending_by_thrall
+            assert "Thrall_Clara" not in engine._pending_by_thrall
+            engine._pending_by_thrall.clear()
+            engine._scheduled_thralls.clear()
+            while not engine._prompt_queue.empty():
+                engine._prompt_queue.get_nowait()
+                engine._prompt_queue.task_done()
+
+            # 4. Name-directed PLAYER_CHAT (per-thrall explicit_id): Clara defers when message starts with "Ashley,"
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="Thrall_Clara",
+                    payload={"player_name": "Daddy", "message": "Ashley, kneel down"},
+                )
+            )
+            assert engine.pending_prompt_count() == 0
+
+            # 5. Joint address ("Ashley and Clara, follow me") -> BOTH receive it!
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    payload={
+                        "player_name": "Daddy",
+                        "message": "Ashley and Clara, follow me",
+                        "pos": {"x": 1050.0, "y": 2000.0, "z": 0.0},
+                    },
+                )
+            )
+            assert engine.pending_prompt_count() == 2
+
+            # 6. Verify /health exposes latency_stats and pending_prompts
+            http_bridge = LocalHTTPBridge(engine, ipc, host="127.0.0.1", port=0)
+            await http_bridge.start()
+            try:
+                assert http_bridge._server is not None and http_bridge._server.sockets
+                port = http_bridge._server.sockets[0].getsockname()[1]
+                async with httpx.AsyncClient() as hc:
+                    r = await hc.get(f"http://127.0.0.1:{port}/health")
+                    assert r.status_code == 200
+                    body = r.json()
+                    assert body["pending_prompts"] == 2
+                    assert "Ashley" in body["latency_stats"]
+            finally:
+                await http_bridge.stop()
+
+            logger.info("PASS: Prompt coalescing, fresh state build, name-directed PLAYER_CHAT, and latency telemetry verified.")
+        finally:
+            await kindroid.aclose()
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     await test_kindroid_http_client_retries_and_cooldown()
@@ -1249,6 +1394,7 @@ async def run_all_tests() -> None:
     await test_localhost_http_bridge()
     await test_dedup_relative_move_and_client_local_mode()
     await test_devious_desires_addon()
+    await test_prompt_coalescing_name_routing_and_latency()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 
