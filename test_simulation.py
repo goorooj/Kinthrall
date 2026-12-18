@@ -410,12 +410,12 @@ async def test_full_world_simulation() -> None:
             await engine.handle_event(ev)
 
         sync_cmds = ipc_bridge.read_outbox()
-        assert len(sync_cmds) == 1
-        assert sync_cmds[0].command_type == "SPAWN_OR_TELEPORT"
-        assert sync_cmds[0].thrall_id == "thrall_aria"
-        assert Position.model_validate(sync_cmds[0].payload["pos"]) == mid_journey_pos
-        assert sync_cmds[0].payload["mode"] == "AUTONOMOUS"
-        assert sync_cmds[0].payload["equipped_weapon"] == "Hunting Bow"
+        spawn_cmds = [c for c in sync_cmds if c.command_type == "SPAWN_OR_TELEPORT"]
+        assert len(spawn_cmds) == 1
+        assert spawn_cmds[0].thrall_id == "thrall_aria"
+        assert Position.model_validate(spawn_cmds[0].payload["pos"]) == mid_journey_pos
+        assert spawn_cmds[0].payload["mode"] == "AUTONOMOUS"
+        assert spawn_cmds[0].payload["equipped_weapon"] == "Hunting Bow"
         logger.info("PASS: SPAWN_OR_TELEPORT emitted with exact virtual coordinates & gear.")
 
         # --------------------------------------------------------------
@@ -786,7 +786,7 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
             )
             await engine.drain_prompts(max_cycles=5)
             assert len(kindroid.calls) == calls_before
-            req_cmds = await ipc_bridge.drain_outbox()
+            req_cmds = [c for c in await ipc_bridge.drain_outbox() if c.command_type == "CLIENT_KINDROID_REQUEST"]
             assert len(req_cmds) == 1
             assert req_cmds[0].command_type == "CLIENT_KINDROID_REQUEST"
             assert req_cmds[0].payload["owner_steam_id"] == "player_A"
@@ -1792,6 +1792,154 @@ async def test_songweaver_addon() -> None:
             await kindroid.aclose()
 
 
+async def test_v040_features() -> None:
+    """Verify v0.4.0: inventory slots, native gathering with tool gating, real workstation crafting,
+    walk-to-furniture pose snapping (chairs, beds, bondage devices), and compact context-gated prompts."""
+    from crafting_catalog import ConanCraftingCatalog, infer_furniture_query_for_pose
+    from http_bridge import format_command_as_line
+    from parser import build_system_prompt
+
+    cat = ConanCraftingCatalog()
+    iron_bar = cat.resolve_recipe("Iron Bar")
+    assert iron_bar is not None and iron_bar.recipe_id == 11501 and iron_bar.station_hint == "Furnace"
+    gruel = cat.resolve_recipe("Gruel")
+    assert gruel is not None and gruel.recipe_id == 13540 and gruel.station_hint == "Campfire"
+    ironstone = cat.resolve_item_template_id("Ironstone")
+    assert ironstone is not None and ironstone[0] == 11001
+
+    # Verify smart furniture inference for chairs, beds, bondage devices, and ground-pose preservation
+    assert infer_furniture_query_for_pose("Sit On Chair - Relaxed", "Let me sit.", ["Wooden Chair (3m)"]) == "SEAT"
+    assert infer_furniture_query_for_pose("Sit On Chair - Throne (Female)", "Taking the throne.", ["Stone Throne (4m)"]) == "Throne"
+    assert infer_furniture_query_for_pose("Sit On Ground", "Sitting on the floor.", ["Wooden Chair (3m)"]) is None
+    assert infer_furniture_query_for_pose("Sit", "I sit in the sand.", ["Wooden Chair (3m)"], is_emote=True) is None
+    assert infer_furniture_query_for_pose("Sit", "Having a seat.", ["Wooden Chair (3m)"], is_emote=True) == "SEAT"
+    assert infer_furniture_query_for_pose("Lie On Bed", "Time to rest.", ["Fiber Bed (5m)"]) == "BED"
+    assert infer_furniture_query_for_pose("Bound - Pillory", "Lock me in.", ["Wooden Pillory (4m)"]) == "Pillory"
+    assert infer_furniture_query_for_pose("Restraint - Tied", "Ready.", ["Torture Cross (4m)"]) == "BONDAGE"
+
+    # Verify new tag parsing
+    p1 = parse_action_response('[CHAT: "On it!"] [GATHER: Iron] [CRAFT: Iron Bar, 10] [STORE: Ironstone, Furnace, 50] [TAKE: Iron Bar, Furnace]')
+    assert p1.gather == "Iron"
+    assert p1.craft == ("Iron Bar", 10, "")
+    assert p1.store == ("Ironstone", "Furnace", 50)
+    assert p1.take == ("Iron Bar", "Furnace", 0)
+
+    with tempfile.TemporaryDirectory(prefix="kinthrall_v040_") as tmp:
+        tmp_path = Path(tmp)
+        cfg = BridgeConfig(
+            kindroid_api_key="test_key",
+            ipc_dir=tmp_path / "ipc",
+            registry_path=tmp_path / "kin_registry.json",
+            key_vault_path=tmp_path / "keys.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            log_dir=tmp_path / "logs",
+            thrall_inventory_slots=24,
+            allow_thrall_gathering=True,
+            allow_thrall_crafting=True,
+            allow_furniture_pose_snap=True,
+            enabled_addons=("devious_desires",),
+        )
+        ipc = IPCBridge(cfg.ipc_dir)
+        registry = KinRegistry(cfg.registry_path)
+        locations = LocationDirectory(cfg.locations_path)
+        kindroid = KindroidClient(api_key="test_key", api_url=cfg.kindroid_api_url)
+        engine = WorldEngine(cfg, registry, locations, kindroid, ipc)
+
+        try:
+            # 1. Register Kin -> automatically emits SET_INVENTORY_SLOTS=24
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="T_Clara",
+                    payload={
+                        "thrall_name": "Clara",
+                        "kin_id": "kin_clara",
+                        "pos": {"x": 1000.0, "y": 2000.0, "z": 0.0},
+                        "inventory": ["Iron Pick", "Ironstone", "Plant Fiber"],
+                        "nearby_objects": ["Furnace (3m)", "Wooden Chair (2m)", "Wooden Pillory (4m)"],
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            reg_cmds = await ipc.drain_outbox()
+            slot_cmds = [c for c in reg_cmds if c.command_type == "SET_INVENTORY_SLOTS"]
+            assert len(slot_cmds) == 1 and slot_cmds[0].payload["slots"] == 24
+            slot_line = format_command_as_line(slot_cmds[0])
+            assert slot_line == "SET_INVENTORY_SLOTS|T_Clara|24"
+
+            clara = registry.get("T_Clara")
+            assert clara is not None
+
+            # 2. Context-gated prompt compaction check:
+            # Clara has Iron Pick + Furnace nearby -> sees [GATHER:] and [CRAFT:], stays compact!
+            prompt_with = build_system_prompt(
+                clara,
+                "Player says: hello",
+                location_label="Home",
+                dd_addon_active=True,
+                allow_gathering=True,
+                allow_crafting=True,
+            )
+            assert "[GATHER:" in prompt_with and "[CRAFT:" in prompt_with
+            assert len(prompt_with) < 2800
+
+            # Without tools or stations -> neither [GATHER:] nor [CRAFT:] clutters the prompt!
+            bare = clara.model_copy(update={"inventory": ["Bread"], "equipped_weapon": "Sword", "nearby_objects": ["Wooden Chair (2m)"]})
+            prompt_bare = build_system_prompt(
+                bare,
+                "Player says: how are you?",
+                location_label="Home",
+                dd_addon_active=False,
+                allow_gathering=True,
+                allow_crafting=True,
+            )
+            assert "[GATHER:" not in prompt_bare and "[CRAFT:" not in prompt_bare
+            assert len(prompt_bare) < 1400
+
+            # 3. Gathering tool gating: Clara has Iron Pick -> Iron succeeds, Wood (no Hatchet, wait Pickaxe? Iron Pick has 'pick' not 'pickaxe'!)
+            await engine.apply_action_command(clara, parse_action_response('[CHAT: "Mining iron!"] [GATHER: Iron]'))
+            g_cmds = [c for c in await ipc.drain_outbox() if c.command_type == "GATHER_RESOURCE"]
+            assert len(g_cmds) == 1
+            assert g_cmds[0].payload["category"] == "IRON"
+            assert g_cmds[0].payload["tool_name"] == "Iron Pick"
+            g_line = format_command_as_line(g_cmds[0])
+            assert g_line == "GATHER_RESOURCE|T_Clara|IRON|Iron Pick" and "||" not in g_line
+
+            # Bare thrall without pick -> [GATHER: Iron] is ignored!
+            clara.inventory = ["Bread"]
+            await engine.apply_action_command(clara, parse_action_response('[CHAT: "Trying!"] [GATHER: Iron]'))
+            assert not [c for c in await ipc.drain_outbox() if c.command_type == "GATHER_RESOURCE"]
+
+            # 4. Real crafting & transfers
+            await engine.apply_action_command(
+                clara,
+                parse_action_response('[CHAT: "Smelting!"] [STORE: Ironstone, Furnace, 40] [CRAFT: Iron Bar, 10]'),
+            )
+            out_c = await ipc.drain_outbox()
+            trf = [c for c in out_c if c.command_type == "TRANSFER_ITEM"]
+            crf = [c for c in out_c if c.command_type == "CRAFT_ITEM"]
+            assert len(trf) == 1 and format_command_as_line(trf[0]) == "TRANSFER_ITEM|T_Clara|STORE|Furnace|11001|40"
+            assert len(crf) == 1 and format_command_as_line(crf[0]) == "CRAFT_ITEM|T_Clara|Furnace|11501|10|11001|Iron Bar"
+
+            # 5. Walk-to-furniture DD pose snapping (Chair -> PLAY_POSE_AT, Ground -> PLAY_POSE)
+            await engine.apply_action_command(clara, parse_action_response('[CHAT: "Sitting down."] [POSE: Sit Chair Relaxed]'))
+            p_cmds = await ipc.drain_outbox()
+            at_cmds = [c for c in p_cmds if c.command_type == "PLAY_POSE_AT"]
+            assert len(at_cmds) == 1 and at_cmds[0].payload["furniture_query"] == "SEAT"
+            at_line = format_command_as_line(at_cmds[0])
+            assert at_line.startswith("PLAY_POSE_AT|T_Clara|SEAT|POSE|") and "||" not in at_line
+
+            # Ground pose stays PLAY_POSE (does not snap onto chair!)
+            await engine.apply_action_command(clara, parse_action_response('[CHAT: "On the floor."] [POSE: Sit Ground]'))
+            p_cmds2 = await ipc.drain_outbox()
+            assert any(c.command_type == "PLAY_POSE" for c in p_cmds2)
+            assert not any(c.command_type == "PLAY_POSE_AT" for c in p_cmds2)
+
+            logger.info("PASS: v0.4.0 features (inventory slots, native gathering tool gating, real workstation crafting/transfers, walk-to-furniture pose snapping, compact context-gated prompts) verified.")
+        finally:
+            await kindroid.aclose()
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     await test_kindroid_http_client_retries_and_cooldown()
@@ -1801,6 +1949,7 @@ async def run_all_tests() -> None:
     await test_devious_desires_addon()
     await test_prompt_coalescing_name_routing_and_latency()
     await test_songweaver_addon()
+    await test_v040_features()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 

@@ -12,6 +12,12 @@ from datetime import datetime
 from typing import Any, Callable
 
 from config import BridgeConfig
+from crafting_catalog import (
+    ConanCraftingCatalog,
+    detect_gather_tool,
+    infer_furniture_query_for_pose,
+    normalize_resource_category,
+)
 from dd_poses import STOP_KEYWORDS, DeviousDesiresCatalog
 from ipc_bridge import IPCBridge
 from key_vault import KeyVault
@@ -99,6 +105,7 @@ class WorldEngine:
         self.active_addons: set[str] = set(config.enabled_addons)
         self._load_persisted_addons()
         self.dd_catalog: DeviousDesiresCatalog = DeviousDesiresCatalog()
+        self.crafting_catalog: ConanCraftingCatalog = ConanCraftingCatalog()
         self.songweaver: SongweaverEngine = songweaver or SongweaverEngine(
             provider=config.songweaver_provider,
             api_url=config.songweaver_api_url,
@@ -251,6 +258,8 @@ class WorldEngine:
             time_of_day=current_time_of_day(),
             dd_addon_active=self.dd_addon_active,
             songweaver_addon_active=self.songweaver_addon_active,
+            allow_gathering=self.config.allow_thrall_gathering,
+            allow_crafting=self.config.allow_thrall_crafting,
         )
 
         # Client-local privacy mode: API key never leaves the owning player's PC.
@@ -417,7 +426,17 @@ class WorldEngine:
         now = self._clock()
 
         if etype == "KIN_REGISTER":
-            self._handle_kin_register(event, now)
+            reg_record = self._handle_kin_register(event, now)
+            if reg_record is not None and self.config.thrall_inventory_slots > 0:
+                await self.ipc_bridge.write_commands(
+                    [
+                        OutboxCommand(
+                            command_type="SET_INVENTORY_SLOTS",
+                            thrall_id=reg_record.thrall_id,
+                            payload={"slots": self.config.thrall_inventory_slots},
+                        )
+                    ]
+                )
         elif etype == "KIN_UNREGISTER":
             self._handle_kin_unregister(event)
         elif etype == "STATE_SYNC":
@@ -461,13 +480,13 @@ class WorldEngine:
             if item and not item.startswith("XX_")
         ]
 
-    def _handle_kin_register(self, event: InboxEvent, now: float) -> None:
+    def _handle_kin_register(self, event: InboxEvent, now: float) -> ThrallRecord | None:
         p = event.payload
         thrall_id = self._resolve_event_thrall_id(event)
         kin_id = str(p.get("kin_id", "")).strip()
         if not thrall_id or not kin_id:
             logger.warning("KIN_REGISTER missing thrall_id or kin_id: %r", event)
-            return
+            return None
 
         existing = self.registry.get(thrall_id)
         owner_id = str(
@@ -620,6 +639,7 @@ class WorldEngine:
             record.owner_online,
             record.current_pos.format_short(),
         )
+        return record
 
     def _handle_kin_unregister(self, event: InboxEvent) -> None:
         thrall_id = self._resolve_event_thrall_id(event)
@@ -732,7 +752,16 @@ class WorldEngine:
                     ),
                 },
             )
-            await self.ipc_bridge.emit_for_thrall(thrall, [sync_cmd])
+            sync_batch = [sync_cmd]
+            if self.config.thrall_inventory_slots > 0:
+                sync_batch.append(
+                    OutboxCommand(
+                        command_type="SET_INVENTORY_SLOTS",
+                        thrall_id=thrall.thrall_id,
+                        payload={"slots": self.config.thrall_inventory_slots},
+                    )
+                )
+            await self.ipc_bridge.emit_for_thrall(thrall, sync_batch)
             logger.info(
                 "Emitted SPAWN_OR_TELEPORT for %s at %s (mode=%s, weapon=%s)",
                 thrall.thrall_name,
@@ -1492,10 +1521,14 @@ class WorldEngine:
                 action.partner_pose,
                 action.equip_on_partner,
                 action.sing,
+                action.gather,
+                action.craft,
+                action.store,
+                action.take,
             )
         ):
             logger.info(
-                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r sing=%r",
+                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r sing=%r gather=%r craft=%r store=%r take=%r",
                 thrall.thrall_name,
                 thrall.thrall_id,
                 action.mode.value if action.mode else None,
@@ -1510,6 +1543,10 @@ class WorldEngine:
                 action.partner_pose,
                 action.equip_on_partner,
                 action.sing,
+                action.gather,
+                action.craft,
+                action.store,
+                action.take,
             )
 
         # Emit weapon equip and combat stance BEFORE mode/movement commands so
@@ -1650,13 +1687,45 @@ class WorldEngine:
             )
 
         if action.emote:
-            outbox_cmds.append(
-                OutboxCommand(
-                    command_type="PLAY_EMOTE",
-                    thrall_id=thrall.thrall_id,
-                    payload={"emote": action.emote.strip()},
+            emote_clean = action.emote.strip()
+            emote_furn_q = (
+                infer_furniture_query_for_pose(
+                    emote_clean,
+                    action.chat_text,
+                    thrall.nearby_objects,
+                    is_emote=True,
                 )
+                if (
+                    self.config.allow_furniture_pose_snap
+                    and not action.use_object
+                    and not action.pose
+                    and not action.partner_pose
+                )
+                else None
             )
+            if emote_furn_q is not None:
+                if thrall.mode == ThrallMode.FOLLOW:
+                    thrall.mode = ThrallMode.AUTONOMOUS
+                outbox_cmds.append(
+                    OutboxCommand(
+                        command_type="PLAY_POSE_AT",
+                        thrall_id=thrall.thrall_id,
+                        payload={
+                            "furniture_query": emote_furn_q,
+                            "layer": "POSE",
+                            "montage": "NONE",
+                            "label": emote_clean,
+                        },
+                    )
+                )
+            else:
+                outbox_cmds.append(
+                    OutboxCommand(
+                        command_type="PLAY_EMOTE",
+                        thrall_id=thrall.thrall_id,
+                        payload={"emote": emote_clean},
+                    )
+                )
 
         # Clear tracked DD pose if moving, following, or using furniture without starting a new pose
         if (
@@ -1688,17 +1757,42 @@ class WorldEngine:
                     if matched is not None:
                         self._clear_partner_link(thrall)
                         thrall.active_pose = matched.name
-                        outbox_cmds.append(
-                            OutboxCommand(
-                                command_type="PLAY_POSE",
-                                thrall_id=thrall.thrall_id,
-                                payload={
-                                    "layer": matched.layer,
-                                    "montage": matched.asset_path,
-                                    "label": matched.name,
-                                },
+                        furn_q = (
+                            infer_furniture_query_for_pose(
+                                matched.name,
+                                action.chat_text,
+                                thrall.nearby_objects,
                             )
+                            if (self.config.allow_furniture_pose_snap and matched.layer == "POSE")
+                            else None
                         )
+                        if furn_q is not None:
+                            if thrall.mode == ThrallMode.FOLLOW:
+                                thrall.mode = ThrallMode.AUTONOMOUS
+                            outbox_cmds.append(
+                                OutboxCommand(
+                                    command_type="PLAY_POSE_AT",
+                                    thrall_id=thrall.thrall_id,
+                                    payload={
+                                        "furniture_query": furn_q,
+                                        "layer": matched.layer,
+                                        "montage": matched.asset_path,
+                                        "label": matched.name,
+                                    },
+                                )
+                            )
+                        else:
+                            outbox_cmds.append(
+                                OutboxCommand(
+                                    command_type="PLAY_POSE",
+                                    thrall_id=thrall.thrall_id,
+                                    payload={
+                                        "layer": matched.layer,
+                                        "montage": matched.asset_path,
+                                        "label": matched.name,
+                                    },
+                                )
+                            )
                     else:
                         logger.warning(
                             "Unknown DD solo pose %r requested by %s; ignoring.",
@@ -1847,6 +1941,115 @@ class WorldEngine:
                                 "label": target_partner,
                             },
                         )
+                    )
+
+        # Native Golem-style resource gathering ([GATHER: Wood|Stone|Iron|Coal|Brimstone|Fiber|Stop])
+        if self.config.allow_thrall_gathering and action.gather:
+            cat = normalize_resource_category(action.gather)
+            if cat == "STOP":
+                outbox_cmds.append(
+                    OutboxCommand(
+                        command_type="GATHER_RESOURCE",
+                        thrall_id=thrall.thrall_id,
+                        payload={"category": "STOP", "tool_name": "NONE"},
+                    )
+                )
+            else:
+                held_items = (thrall.equipped_weapon, *thrall.inventory)
+                tool = detect_gather_tool(held_items, cat)
+                if tool is None and cat != "FIBER":
+                    logger.info(
+                        "Ignored [GATHER: %s] from %s: no matching Pick/Hatchet/Sickle in inventory (%r).",
+                        cat,
+                        thrall.thrall_name,
+                        thrall.inventory,
+                    )
+                else:
+                    if thrall.mode == ThrallMode.FOLLOW:
+                        thrall.mode = ThrallMode.AUTONOMOUS
+                    thrall.active_pose = ""
+                    self._clear_partner_link(thrall)
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="GATHER_RESOURCE",
+                            thrall_id=thrall.thrall_id,
+                            payload={
+                                "category": cat,
+                                "tool_name": tool or "NONE",
+                            },
+                        )
+                    )
+
+        # Workstation / Chest item transfers ([STORE: ...] / [TAKE: ...])
+        if self.config.allow_thrall_crafting:
+            if action.store:
+                item_q, station_q, qty = action.store
+                resolved_item = self.crafting_catalog.resolve_item_template_id(item_q)
+                if resolved_item is not None:
+                    tpl_id, canon_name = resolved_item
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="TRANSFER_ITEM",
+                            thrall_id=thrall.thrall_id,
+                            payload={
+                                "direction": "STORE",
+                                "station_query": station_q,
+                                "item_template_id": tpl_id,
+                                "quantity": qty,
+                                "item_name": canon_name,
+                            },
+                        )
+                    )
+                else:
+                    logger.warning("Unknown item %r in [STORE:] for %s.", item_q, thrall.thrall_name)
+
+            if action.take:
+                item_q, station_q, qty = action.take
+                resolved_item = self.crafting_catalog.resolve_item_template_id(item_q)
+                if resolved_item is not None:
+                    tpl_id, canon_name = resolved_item
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="TRANSFER_ITEM",
+                            thrall_id=thrall.thrall_id,
+                            payload={
+                                "direction": "TAKE",
+                                "station_query": station_q,
+                                "item_template_id": tpl_id,
+                                "quantity": qty,
+                                "item_name": canon_name,
+                            },
+                        )
+                    )
+                else:
+                    logger.warning("Unknown item %r in [TAKE:] for %s.", item_q, thrall.thrall_name)
+
+            if action.craft:
+                recipe_q, count, station_override = action.craft
+                resolved_recipe = self.crafting_catalog.resolve_recipe(
+                    recipe_q, station_override=station_override
+                )
+                if resolved_recipe is not None:
+                    if thrall.mode == ThrallMode.FOLLOW:
+                        thrall.mode = ThrallMode.AUTONOMOUS
+                    thrall.active_pose = ""
+                    self._clear_partner_link(thrall)
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="CRAFT_ITEM",
+                            thrall_id=thrall.thrall_id,
+                            payload={
+                                "station_query": resolved_recipe.station_hint,
+                                "recipe_id": resolved_recipe.recipe_id,
+                                "count": count,
+                                "ingredients_csv": resolved_recipe.ingredients_csv,
+                                "recipe_label": resolved_recipe.name,
+                            },
+                        )
+                    )
+                else:
+                    logger.warning(
+                        "Unknown recipe %r in [CRAFT:] for %s.", recipe_q, thrall.thrall_name
                     )
 
         # Songweaver autonomous Kin casting ([SING: ...]) — requires Lute or Resonance Stone equipped or in backpack!

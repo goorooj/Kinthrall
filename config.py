@@ -48,6 +48,12 @@ class BridgeConfig:
     http_bridge_host: str = "127.0.0.1"
     http_bridge_port: int = 8765
 
+    # Thrall v0.4.0 gameplay features (configurable per server)
+    thrall_inventory_slots: int = 20
+    allow_thrall_gathering: bool = True
+    allow_thrall_crafting: bool = True
+    allow_furniture_pose_snap: bool = True
+
     # Optional comma-separated addon IDs to pre-enable (e.g. "devious_desires,songweaver")
     enabled_addons: tuple[str, ...] = ()
 
@@ -110,6 +116,19 @@ class BridgeConfig:
             in ("1", "true", "yes", "on"),
             http_bridge_host=os.getenv("HTTP_BRIDGE_HOST", "127.0.0.1").strip(),
             http_bridge_port=int(os.getenv("HTTP_BRIDGE_PORT", "8765")),
+            thrall_inventory_slots=max(0, int(os.getenv("THRALL_INVENTORY_SLOTS", "20"))),
+            allow_thrall_gathering=os.getenv("ALLOW_THRALL_GATHERING", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            allow_thrall_crafting=os.getenv("ALLOW_THRALL_CRAFTING", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            allow_furniture_pose_snap=os.getenv("ALLOW_FURNITURE_POSE_SNAP", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
             enabled_addons=tuple(
                 a.strip().lower()
                 for a in os.getenv("ENABLED_ADDONS", "").split(",")

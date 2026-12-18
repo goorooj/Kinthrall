@@ -1,0 +1,435 @@
+"""Conan Exiles crafting catalog, harvesting tool matcher, and furniture-pose router.
+
+Loads ``conan_recipes.json`` (exported directly from Conan Exiles Enhanced's
+``RecipesTable`` and ``ItemTable``) to resolve real vanilla Recipe IDs,
+Item Template IDs, station hints, gathering tools, and smart furniture snapping
+for chairs, beds, and mod placeables / bondage devices.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+logger = logging.getLogger("conan_kindroid_bridge.crafting_catalog")
+
+_DEFAULT_CATALOG_PATH = Path(__file__).resolve().parent / "conan_recipes.json"
+
+
+# ---------------------------------------------------------------------------
+# Resource Gathering Categories & Tool Detection
+# ---------------------------------------------------------------------------
+
+RESOURCE_CATEGORY_ALIASES: dict[str, str] = {
+    "wood": "WOOD",
+    "holz": "WOOD",
+    "timber": "WOOD",
+    "tree": "WOOD",
+    "trees": "WOOD",
+    "baum": "WOOD",
+    "bäume": "WOOD",
+    "bark": "WOOD",
+    "rinde": "WOOD",
+    "branch": "WOOD",
+    "branches": "WOOD",
+    "stone": "STONE",
+    "stein": "STONE",
+    "steine": "STONE",
+    "rock": "STONE",
+    "rocks": "STONE",
+    "iron": "IRON",
+    "ironstone": "IRON",
+    "eisen": "IRON",
+    "eisenerz": "IRON",
+    "ore": "IRON",
+    "erz": "IRON",
+    "coal": "COAL",
+    "kohle": "COAL",
+    "brimstone": "BRIMSTONE",
+    "schwefel": "BRIMSTONE",
+    "sulfur": "BRIMSTONE",
+    "crystal": "BRIMSTONE",
+    "fiber": "FIBER",
+    "plant fiber": "FIBER",
+    "faser": "FIBER",
+    "fasern": "FIBER",
+    "plants": "FIBER",
+    "pflanzen": "FIBER",
+    "aloe": "FIBER",
+    "bush": "FIBER",
+    "bushes": "FIBER",
+    "lotus": "FIBER",
+    "any": "ANY",
+    "all": "ANY",
+    "resources": "ANY",
+    "stop": "STOP",
+    "none": "STOP",
+    "cancel": "STOP",
+}
+
+# Preferred tool keywords per resource category (checked against equipped weapon + inventory)
+_TOOL_KEYWORDS_BY_CATEGORY: dict[str, tuple[str, ...]] = {
+    "WOOD": ("hatchet", "pickaxe", "axt", "beil", "spitzhacke", "axe"),
+    "STONE": ("pick", "pickaxe", "spitzhacke", "hacke"),
+    "IRON": ("pick", "pickaxe", "spitzhacke", "hacke"),
+    "COAL": ("pick", "pickaxe", "spitzhacke", "hacke"),
+    "BRIMSTONE": ("pick", "pickaxe", "spitzhacke", "hacke"),
+    "FIBER": ("sickle", "sichel", "scythe"),
+    "ANY": ("pick", "pickaxe", "hatchet", "sickle", "spitzhacke", "beil", "sichel", "axe"),
+}
+
+_ANY_TOOL_KEYWORDS: tuple[str, ...] = (
+    "pick",
+    "pickaxe",
+    "hatchet",
+    "sickle",
+    "cleaver",
+    "skinning knife",
+    "spitzhacke",
+    "beil",
+    "sichel",
+    "hackmesser",
+)
+
+_GATHER_HINT_RE = re.compile(
+    r"\b(gather|harvest|mine|chop|farm|forage|wood|stone|iron|ironstone|coal|brimstone|fiber|"
+    r"abbau\w*|sammel\w*|hack\w*|holz|stein\w*|eisen\w*|kohle|schwefel|faser\w*|spitzhacke|axt|beil|sichel)\b",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# Workstation / Chest / Furniture Detection
+# ---------------------------------------------------------------------------
+
+_WORKSTATION_OR_CHEST_KEYWORDS: tuple[str, ...] = (
+    "furnace",
+    "campfire",
+    "stove",
+    "bonfire",
+    "fireplace",
+    "hearth",
+    "cauldron",
+    "blacksmith",
+    "carpenter",
+    "armorer",
+    "tanner",
+    "tannery",
+    "alchem",
+    "artisan",
+    "tinker",
+    "casting",
+    "grinder",
+    "dryer",
+    "fluid press",
+    "fermentation",
+    "preservation",
+    "compost",
+    "wheel of pain",
+    "thaumaturgy",
+    "bench",
+    "kiln",
+    "smelter",
+    "forge",
+    "chest",
+    "box",
+    "cupboard",
+    "cabinet",
+    "vault",
+    "crate",
+    "ofen",
+    "lagerfeuer",
+    "herd",
+    "schmiede",
+    "werkbank",
+    "truhe",
+    "kiste",
+)
+
+_SEAT_KEYWORDS: tuple[str, ...] = (
+    "chair",
+    "stool",
+    "bench",
+    "throne",
+    "couch",
+    "divan",
+    "seat",
+    "armchair",
+    "stuhl",
+    "hocker",
+    "bank",
+    "thron",
+    "sessel",
+)
+
+_BED_KEYWORDS: tuple[str, ...] = (
+    "bed",
+    "bedroll",
+    "divan",
+    "mattress",
+    "cot",
+    "bett",
+    "lager",
+)
+
+_BONDAGE_KEYWORDS: tuple[str, ...] = (
+    "pillory",
+    "cross",
+    "cage",
+    "rack",
+    "shackle",
+    "stock",
+    "stocks",
+    "post",
+    "wheel",
+    "gibbet",
+    "torture",
+    "bondage",
+    "frame",
+    "restraint",
+    "pranger",
+    "kreuz",
+    "käfig",
+    "fessel",
+)
+
+# Specific Conan crafting station ID -> readable station search query
+_STATION_ID_HINTS: dict[str, str] = {
+    "89101": "Furnace",
+    "89001": "Campfire",
+    "89102": "Blacksmith",
+    "89103": "Cauldron",
+    "89104": "Tannery",
+    "89105": "Armorer",
+    "18528": "Carpenter",
+    "18539": "Tannery",
+    "89010": "Stove",
+}
+
+_GROUND_OVERRIDE_RE = re.compile(
+    r"\b(on the ground|on the floor|in the sand|in the dirt|on the grass|am boden|auf dem boden|im sand)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_resource_category(raw: str) -> str:
+    """Normalize a resource name into a canonical UE5 category token."""
+    clean = re.sub(r"\s+", " ", (raw or "").strip().lower())
+    if not clean:
+        return "ANY"
+    if clean in RESOURCE_CATEGORY_ALIASES:
+        return RESOURCE_CATEGORY_ALIASES[clean]
+    for alias, cat in RESOURCE_CATEGORY_ALIASES.items():
+        if alias in clean:
+            return cat
+    return clean.upper()
+
+
+def has_any_gather_tool(items: Iterable[str]) -> bool:
+    """Return True if the thrall has any gathering tool equipped or in inventory."""
+    for item in items:
+        low = (item or "").strip().lower()
+        if not low:
+            continue
+        if any(kw in low for kw in _ANY_TOOL_KEYWORDS):
+            return True
+    return False
+
+
+def detect_gather_tool(items: Iterable[str], category: str) -> str | None:
+    """Return the best matching gathering tool item name for *category*, or None."""
+    cat = normalize_resource_category(category)
+    kws = _TOOL_KEYWORDS_BY_CATEGORY.get(cat, _ANY_TOOL_KEYWORDS)
+    # Respect keyword priority order (e.g. Hatchet before Pickaxe for WOOD)
+    clean_items = [str(it).strip() for it in items if str(it).strip()]
+    for kw in kws:
+        for it in clean_items:
+            if kw in it.lower():
+                return it
+    return None
+
+
+def chat_mentions_gathering(text: str) -> bool:
+    """Return True if the incoming event/chat mentions harvesting or resources."""
+    return bool(_GATHER_HINT_RE.search(text or ""))
+
+
+def has_nearby_workstation_or_chest(nearby_objects: Iterable[str]) -> bool:
+    """Return True if any crafting station or storage chest is in *nearby_objects*."""
+    for obj in nearby_objects:
+        low = (obj or "").strip().lower()
+        if any(kw in low for kw in _WORKSTATION_OR_CHEST_KEYWORDS):
+            return True
+    return False
+
+
+def _nearby_contains_any(nearby_objects: Iterable[str], keywords: tuple[str, ...]) -> str | None:
+    """Return the first matching keyword if any object in *nearby_objects* matches."""
+    for obj in nearby_objects:
+        low = (obj or "").strip().lower()
+        for kw in keywords:
+            if kw in low:
+                return kw
+    return None
+
+
+def infer_furniture_query_for_pose(
+    pose_name: str,
+    chat_text: str,
+    nearby_objects: Iterable[str],
+    *,
+    is_emote: bool = False,
+) -> str | None:
+    """Return a UE5 furniture query (``'SEAT'``, ``'BED'``, ``'BONDAGE'``, or specific name)
+    when the requested pose/emote should walk to an unoccupied chair, bed, or bondage device.
+
+    Returns ``None`` if the thrall explicitly asked for a ground/floor pose or no matching
+    furniture exists in *nearby_objects*.
+    """
+    objs = list(nearby_objects)
+    if not objs:
+        return None
+
+    low_pose = (pose_name or "").strip().lower()
+    if not low_pose:
+        return None
+
+    # Explicit ground/floor intent never snaps onto a chair or bed
+    if any(k in low_pose for k in ("ground", "floor", "kneel", "squat", "crouch")):
+        if not any(k in low_pose for k in ("pillory", "cross", "cage", "rack", "shackle", "stock", "bondage")):
+            return None
+    if _GROUND_OVERRIDE_RE.search(chat_text or ""):
+        return None
+
+    # 1. Bondage / restraint devices (match specific device first if nearby!)
+    if any(k in low_pose for k in ("pillory", "cross", "cage", "rack", "shackle", "stock", "bondage", "tied", "torture", "gibbet", "frame", "restraint", "bound")):
+        for specific in ("pillory", "cross", "cage", "rack", "stock", "shackle", "gibbet", "wheel", "post"):
+            if specific in low_pose and _nearby_contains_any(objs, (specific,)):
+                return specific.capitalize()
+        if _nearby_contains_any(objs, _BONDAGE_KEYWORDS):
+            return "BONDAGE"
+
+    # 2. Thrones / Chairs / Benches / Stools
+    if "throne" in low_pose and _nearby_contains_any(objs, ("throne", "thron")):
+        return "Throne"
+    if (
+        any(k in low_pose for k in ("chair", "armchair", "stool", "bench", "ledge", "sit"))
+        or (is_emote and low_pose in ("sit", "sits", "sitting"))
+    ):
+        if _nearby_contains_any(objs, _SEAT_KEYWORDS):
+            return "SEAT"
+
+    # 3. Beds / Divans / Sleeping
+    if (
+        any(k in low_pose for k in ("bed", "sleep", "lie", "lying", "lounge", "nap"))
+        or (is_emote and low_pose in ("sleep", "lounge"))
+    ):
+        if _nearby_contains_any(objs, _BED_KEYWORDS):
+            return "BED"
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Real Conan Recipes & Items Catalog
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True, slots=True)
+class ResolvedRecipe:
+    recipe_id: int
+    name: str
+    station_hint: str
+    ingredient_ids: tuple[int, ...]
+
+    @property
+    def ingredients_csv(self) -> str:
+        return ",".join(str(i) for i in self.ingredient_ids) if self.ingredient_ids else "NONE"
+
+
+class ConanCraftingCatalog:
+    """Lookup index over Conan Exiles Enhanced's exported ``conan_recipes.json``."""
+
+    def __init__(self, catalog_path: Path | None = None) -> None:
+        self.path = catalog_path or _DEFAULT_CATALOG_PATH
+        self._recipes: dict[str, dict[str, Any]] = {}
+        self._items: dict[str, int] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            logger.warning("Crafting catalog not found at %s; crafting lookup disabled.", self.path)
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self._recipes = data.get("recipes") or {}
+            self._items = {str(k).lower(): int(v) for k, v in (data.get("items") or {}).items()}
+            logger.info(
+                "Loaded Conan crafting catalog: %d recipes, %d items from %s",
+                len(self._recipes),
+                len(self._items),
+                self.path.name,
+            )
+        except Exception as exc:
+            logger.warning("Failed to load crafting catalog %s: %s", self.path, exc)
+
+    def resolve_recipe(self, query: str, station_override: str = "") -> ResolvedRecipe | None:
+        """Resolve a recipe name (exact or fuzzy substring) into a ``ResolvedRecipe``."""
+        raw = re.sub(r"\s+", " ", (query or "").strip().lower())
+        if not raw or not self._recipes:
+            return None
+
+        entry = self._recipes.get(raw)
+        if entry is None:
+            # Singularize simple plural ("iron bars" -> "iron bar")
+            if raw.endswith("s") and raw[:-1] in self._recipes:
+                entry = self._recipes[raw[:-1]]
+            else:
+                # Shortest substring match wins
+                matches = [
+                    (len(k), v)
+                    for k, v in self._recipes.items()
+                    if raw in k or k in raw
+                ]
+                if matches:
+                    matches.sort(key=lambda pair: pair[0])
+                    entry = matches[0][1]
+
+        if entry is None:
+            return None
+
+        st_hint = station_override.strip()
+        if not st_hint:
+            raw_st = str(entry.get("stations") or "").strip()
+            first_st = raw_st.split(",")[0].strip() if raw_st else ""
+            st_hint = _STATION_ID_HINTS.get(first_st, "ANY")
+
+        ing_ids = tuple(
+            int(ing[0])
+            for ing in (entry.get("ingredients") or ())
+            if isinstance(ing, (list, tuple)) and ing and int(ing[0]) > 0
+        )
+        return ResolvedRecipe(
+            recipe_id=int(entry["id"]),
+            name=str(entry["name"]),
+            station_hint=st_hint or "ANY",
+            ingredient_ids=ing_ids,
+        )
+
+    def resolve_item_template_id(self, query: str) -> tuple[int, str] | None:
+        """Resolve a Conan item name into ``(template_id, canonical_name)``."""
+        raw = re.sub(r"\s+", " ", (query or "").strip().lower())
+        if not raw or not self._items:
+            return None
+        if raw in self._items:
+            return self._items[raw], query.strip()
+        if raw.endswith("s") and raw[:-1] in self._items:
+            return self._items[raw[:-1]], query.strip()
+        matches = [(len(k), k, v) for k, v in self._items.items() if raw in k]
+        if matches:
+            matches.sort(key=lambda t: t[0])
+            _, k, v = matches[0]
+            return v, k.title()
+        return None

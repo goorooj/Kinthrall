@@ -90,9 +90,65 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
             [
                 "PLAY_POSE",
                 tid,
-                _clean_field(p.get("layer", "POSE")),
-                _clean_field(p.get("montage", "")),
-                _clean_field(p.get("label", "")),
+                _clean_field(p.get("layer", "POSE")) or "POSE",
+                _clean_field(p.get("montage", "")) or "NONE",
+                _clean_field(p.get("label", "")) or "Pose",
+            ]
+        )
+
+    if ctype == "PLAY_POSE_AT":
+        return "|".join(
+            [
+                "PLAY_POSE_AT",
+                tid,
+                _clean_field(p.get("furniture_query", "SEAT")) or "SEAT",
+                _clean_field(p.get("layer", "POSE")) or "POSE",
+                _clean_field(p.get("montage", "")) or "NONE",
+                _clean_field(p.get("label", "")) or "Pose",
+            ]
+        )
+
+    if ctype == "SET_INVENTORY_SLOTS":
+        return "|".join(
+            [
+                "SET_INVENTORY_SLOTS",
+                tid,
+                str(max(0, int(p.get("slots", 20)))),
+            ]
+        )
+
+    if ctype == "GATHER_RESOURCE":
+        return "|".join(
+            [
+                "GATHER_RESOURCE",
+                tid,
+                _clean_field(p.get("category", "ANY")) or "ANY",
+                _clean_field(p.get("tool_name", "")) or "NONE",
+            ]
+        )
+
+    if ctype == "CRAFT_ITEM":
+        return "|".join(
+            [
+                "CRAFT_ITEM",
+                tid,
+                _clean_field(p.get("station_query", "ANY")) or "ANY",
+                str(int(p.get("recipe_id", 0))),
+                str(max(1, int(p.get("count", 1)))),
+                _clean_field(p.get("ingredients_csv", "")) or "NONE",
+                _clean_field(p.get("recipe_label", "Item")) or "Item",
+            ]
+        )
+
+    if ctype == "TRANSFER_ITEM":
+        return "|".join(
+            [
+                "TRANSFER_ITEM",
+                tid,
+                _clean_field(p.get("direction", "STORE")) or "STORE",
+                _clean_field(p.get("station_query", "Chest")) or "Chest",
+                str(int(p.get("item_template_id", 0))),
+                str(int(p.get("quantity", 0))),
             ]
         )
 

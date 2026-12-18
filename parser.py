@@ -7,6 +7,11 @@ import random
 import re
 from typing import Iterable
 
+from crafting_catalog import (
+    chat_mentions_gathering,
+    has_any_gather_tool,
+    has_nearby_workstation_or_chest,
+)
 from dd_poses import build_dd_prompt_section
 from models import ActionCommand, CombatTargetPolicy, Position, ThrallMode, ThrallRecord
 from songweaver import build_songweaver_prompt_section, get_caster_style
@@ -224,6 +229,8 @@ def build_system_prompt(
     time_of_day: str = "Day",
     dd_addon_active: bool = False,
     songweaver_addon_active: bool = False,
+    allow_gathering: bool = True,
+    allow_crafting: bool = True,
 ) -> str:
     """Build the full message sent to Kindroid with concise in-world system context.
 
@@ -277,29 +284,45 @@ def build_system_prompt(
             if caster_style is not None
             else ""
         )
-        landmarks_line = f"Known Landmarks: {loc_sample}\n" if (include_landmarks and loc_sample) else ""
+        # Context-gated gathering tag (only injected when holding a tool or asked about resources)
+        gather_tags = ""
+        if allow_gathering and (
+            has_any_gather_tool((thrall.equipped_weapon, *thrall.inventory))
+            or chat_mentions_gathering(clean_event)
+        ):
+            gather_tags = (
+                "  [GATHER: Wood|Stone|Iron|Coal|Brimstone|Fiber|Stop] "
+                "(mine/chop/harvest nearby nodes using a real Pick/Hatchet/Sickle in your inventory; Stop halts)\n"
+            )
+        # Context-gated workstation crafting & storage tags (only injected near stations/chests)
+        craft_tags = ""
+        if allow_crafting and has_nearby_workstation_or_chest(thrall.nearby_objects):
+            craft_tags = (
+                "  [CRAFT: ItemName, Qty] (walk to nearby workstation, deposit matching ingredients & craft, e.g. [CRAFT: Iron Bar, 10] or [CRAFT: Gruel, 5])\n"
+                "  [STORE: ItemName, StationOrChest] or [TAKE: ItemName, StationOrChest] (move items to/from nearby chests or stations)\n"
+            )
+        landmarks_line = f"Landmarks: {loc_sample}\n" if (include_landmarks and loc_sample) else ""
         system_block = (
-            "[SYSTEM CONTEXT — CONAN EXILES EXILED LANDS]\n"
-            f"You are {thrall.thrall_name}, a living companion and thrall in the Exiled Lands. "
-            "Stay completely in character at all times. Keep spoken lines vivid and concise.\n"
-            f"State: Mode={thrall.mode.value} | Location={location_label} {thrall.current_pos.format_short()} "
+            "[SYSTEM CONTEXT — CONAN EXILES]\n"
+            f"You are {thrall.thrall_name}, a living thrall in the Exiled Lands. Stay in character; keep spoken lines vivid and concise.\n"
+            f"State: Mode={thrall.mode.value} | Loc={location_label} {thrall.current_pos.format_short()} "
             f"| Travel={travel_status} | Weapon={thrall.equipped_weapon} "
-            f"| Inventory={inv_str} "
-            f"| NearbyObjects={objects_str}{pose_clause} "
-            f"| CombatStance={thrall.combat_target} | Time={time_of_day} "
-            f"| NearbyPlayers={players_note} | NearbyCompanions={nearby_str}\n"
+            f"| Inv={inv_str} | NearbyObjects={objects_str}{pose_clause} "
+            f"| Stance={thrall.combat_target} | Time={time_of_day} "
+            f"| Players={players_note} | Companions={nearby_str}\n"
             f"{landmarks_line}"
-            "Append any applicable machine-readable action tags at the END of your reply:\n"
-            '  [CHAT: "Spoken text to broadcast in local chat"]\n'
-            "  [MODE: AUTONOMOUS] or [MODE: FOLLOW] or [MODE: GUARD]\n"
-            "  [MOVE: WANDER] or [MOVE: NORTH/SOUTH/EAST/WEST/NE/NW/SE/SW 15m] or [MOVE: LocationName] (1m = 100 UE units; prefer direction+meters; never combine [MOVE] with [MODE: FOLLOW])\n"
-            "  [USE: ObjectName] (walk to and use an object from NearbyObjects, e.g. [USE: Bed], [USE: Chair], or [USE: Stop] to stop using)\n"
-            "  [EMOTE: EmoteName] (standalone, works anywhere: Sit, Sleep, Eat, Drink, Dance, Cheer, Wave, Bow, Salute, Kneel, Laugh, Clap, Sulk, Lean, Pray, Kiss, Lounge, Yawn, HandsOnHips, Stop)\n"
+            "Append applicable action tags at the END of your reply:\n"
+            '  [CHAT: "Spoken dialogue for local chat"]\n'
+            "  [MODE: AUTONOMOUS | FOLLOW | GUARD]\n"
+            "  [MOVE: WANDER | N/S/E/W/NE/NW/SE/SW 15m | LocationName] (never combine with [MODE: FOLLOW])\n"
+            "  [USE: ObjectName | Stop] (walk to & use NearbyObjects; prefer chairs/beds/devices over sitting on floor)\n"
+            "  [EMOTE: Sit|Sleep|Eat|Drink|Dance|Cheer|Wave|Bow|Salute|Kneel|Laugh|Clap|Sulk|Lean|Pray|Kiss|Lounge|Yawn|Stop]\n"
             f"{dd_tags}"
             f"{songweaver_tags}"
-            "  [EQUIP: WeaponTypeOrName]\n"
-            "  [TARGET: Hostile | Passive | Clear]\n"
-            "Only include tags when you want to speak or take that action.\n"
+            f"{gather_tags}"
+            f"{craft_tags}"
+            "  [EQUIP: WeaponOrToolName] | [TARGET: Hostile | Passive | Clear]\n"
+            "Only include tags you want to perform. Sit/bed/device poses auto-walk to an unoccupied seat/bed/device near the player if one is nearby.\n"
             "[END SYSTEM CONTEXT]\n\n"
         )
         return f"{system_block}{clean_event}"
@@ -355,6 +378,45 @@ def _parse_move_value(value: str) -> Position | str | None:
     return cleaned
 
 
+def _parse_craft_value(value: str) -> tuple[str, int, str] | None:
+    """Parse ``[CRAFT: ItemName, Qty(, Station)]`` -> ``(item_name, qty, station_hint)``."""
+    parts = [p.strip().strip("\"'") for p in value.split(",") if p.strip()]
+    if not parts:
+        return None
+    item_name = parts[0]
+    qty = 1
+    station = ""
+    if len(parts) >= 2:
+        m_num = re.search(r"\d+", parts[1])
+        if m_num:
+            qty = max(1, min(200, int(m_num.group(0))))
+        else:
+            station = parts[1]
+    if len(parts) >= 3:
+        if not station:
+            station = parts[2]
+        else:
+            m_num = re.search(r"\d+", parts[2])
+            if m_num:
+                qty = max(1, min(200, int(m_num.group(0))))
+    return (item_name, qty, station)
+
+
+def _parse_transfer_value(value: str) -> tuple[str, str, int] | None:
+    """Parse ``[STORE/TAKE: ItemName, StationOrChest(, Qty)]`` -> ``(item_name, station, qty)``."""
+    parts = [p.strip().strip("\"'") for p in value.split(",") if p.strip()]
+    if not parts:
+        return None
+    item_name = parts[0]
+    station = parts[1] if len(parts) >= 2 else "Chest"
+    qty = 0  # 0 = move all available
+    if len(parts) >= 3:
+        m_num = re.search(r"\d+", parts[2])
+        if m_num:
+            qty = max(0, int(m_num.group(0)))
+    return (item_name, station, qty)
+
+
 def parse_action_response(
     raw_text: str,
     *,
@@ -380,6 +442,10 @@ def parse_action_response(
     partner_pose: str | None = None
     equip_on_partner: str | None = None
     sing: str | None = None
+    gather: str | None = None
+    craft: tuple[str, int, str] | None = None
+    store: tuple[str, str, int] | None = None
+    take: tuple[str, str, int] | None = None
 
     for match in _TAG_BLOCK_RE.finditer(raw_text):
         tag = match.group("tag").strip().upper()
@@ -418,6 +484,20 @@ def parse_action_response(
             equip_on_partner = value
         elif tag in ("SING", "SONG", "SONGWEAVE", "SPELLSONG"):
             sing = value
+        elif tag in ("GATHER", "HARVEST", "MINE", "CHOP"):
+            gather = value
+        elif tag in ("CRAFT", "COOK", "SMELT", "MAKE"):
+            parsed_craft = _parse_craft_value(value)
+            if parsed_craft is not None:
+                craft = parsed_craft
+        elif tag in ("STORE", "DEPOSIT", "PUT_IN"):
+            parsed_store = _parse_transfer_value(value)
+            if parsed_store is not None:
+                store = parsed_store
+        elif tag in ("TAKE", "WITHDRAW", "GRAB_FROM"):
+            parsed_take = _parse_transfer_value(value)
+            if parsed_take is not None:
+                take = parsed_take
 
     # Strip every [TAG: ...] block cleanly from spoken prose
     stripped_prose = _TAG_BLOCK_RE.sub("", raw_text)
@@ -445,5 +525,9 @@ def parse_action_response(
         partner_pose=partner_pose,
         equip_on_partner=equip_on_partner,
         sing=sing,
+        gather=gather,
+        craft=craft,
+        store=store,
+        take=take,
         raw_response=raw_text,
     )

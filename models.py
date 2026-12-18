@@ -125,6 +125,10 @@ class ActionCommand(BaseModel):
     partner_pose: str | None = None
     equip_on_partner: str | None = None
     sing: str | None = None
+    gather: str | None = None
+    craft: tuple[str, int, str] | None = None
+    store: tuple[str, str, int] | None = None
+    take: tuple[str, str, int] | None = None
     raw_response: str = ""
 
 
@@ -163,8 +167,13 @@ OutboxCommandType = Literal[
     "USE_OBJECT",
     "PLAY_EMOTE",
     "PLAY_POSE",
+    "PLAY_POSE_AT",
     "PLAY_PARTNER_POSE",
     "CAST_SPELL",
+    "SET_INVENTORY_SLOTS",
+    "GATHER_RESOURCE",
+    "CRAFT_ITEM",
+    "TRANSFER_ITEM",
     "CLIENT_KINDROID_REQUEST",
 ]
 
