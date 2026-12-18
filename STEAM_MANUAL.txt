@@ -1,0 +1,252 @@
+[h1]Kinthrall (Kindroid Bridge for Conan Exiles Enhanced) — Complete User & Host Manual[/h1]
+
+Welcome to [b]Kinthrall[/b] — the mod that turns your Conan Exiles Enhanced thralls into living, autonomous [url=https://kindroid.ai/]Kindroid AI[/url] companions. They hear Local Chat, talk in character, banter with each other, walk around naturally, sit on chairs and beds, mine ore and chop wood with real tools, craft at your workstations, and even weave chaotic bardic song-magic!
+
+[b]Important — Who Needs What?[/b]
+[list]
+[*][b]Players joining a Dedicated Server:[/b] You ONLY need the Steam Workshop mod(s). You do [b]NOT[/b] need Python or any external software on your PC.
+[*][b]Dedicated Server Hosts & Single-Player / Co-op Hosts:[/b] You run the lightweight companion Python bridge ([url=https://github.com/goorooj/Kinthrall]GitHub: goorooj/Kinthrall[/url]) on the same machine as the server or game.
+[/list]
+
+[hr][/hr]
+
+[h1]1. Mods & Recommended Load Order[/h1]
+
+All Kinthrall mods have [b]zero base-game file overrides[/b] and work cleanly alongside other mods (including Tot! Chat 2 Enhanced).
+
+[list]
+[*][b]Core Mod (Required):[/b] [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3853517294]Kindroid Bridge for Conan Exiles Enhanced[/url] (Workshop ID: [code]3853517294[/code])
+[*][b]Optional Addon — Devious Desires:[/b] [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3856342142]Kinthrall - Devious Desires Addon[/url] (Workshop ID: [code]3856342142[/code]) — [i]Only install if you also run Devious Desires Enhanced (3731681816).[/i]
+[*][b]Optional Addon — Songweaver:[/b] [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3857742104]Kinthrall - Songweaver Addon[/url] (Workshop ID: [code]3857742104[/code]) — [i]Standalone bardic song-magic addon, no extra mods required.[/i]
+[/list]
+
+[b]Load Order:[/b]
+[code]
+... (your other mods, e.g. Tot! Chat 2 Enhanced, Devious Desires Enhanced) ...
+Kindroid Bridge for Conan Exiles Enhanced (3853517294)
+Kinthrall - Devious Desires Addon (3856342142)   [optional]
+Kinthrall - Songweaver Addon (3857742104)         [optional]
+[/code]
+
+[hr][/hr]
+
+[h1]2. Player Guide — Linking Your First Thrall[/h1]
+
+[b]Step 1: Get your Kindroid ID & API Key[/b]
+[list]
+[*]Open the [url=https://kindroid.ai/]Kindroid[/url] app or website → go to your Kin's [b]Settings → General / API[/b].
+[*]Copy the [b]AI ID[/b] (identifies which Kin to connect).
+[*]Copy your [b]API Key[/b] (starts with [code]kn_...[/code]).
+[/list]
+
+[b]Step 2: Connect the Thrall In-Game[/b]
+[list]
+[*]Place or approach any thrall you own.
+[*]Hold the [b]Interact[/b] key ([b]E[/b]) to open the radial menu and click [b]Connect Kindroid[/b].
+[*]Paste your [b]Kindroid AI ID[/b].
+[*]Enter your [b]Kindroid API Key[/b] (or leave blank if the server admin provides a shared default key).
+[*]Choose your privacy option ([b]Keep Kin online 24/7[/b]):
+  [list]
+  [*][b]Unchecked (Local-Only / Private):[/b] Your API key stays strictly on your own PC and is never sent to the server. Conan will ask once to allow [code]https://api.kindroid.ai[/code] — approve it. Your Kin is active while you are playing and pauses when you log off.
+  [*][b]Checked (Online 24/7):[/b] Your API key is stored in the server's private key vault so your Kin stays alive 24/7, chats with other Kins, and reacts even while you are offline.
+  [/list]
+[*]Click [b]Connect[/b] and say hello in [b]Local Chat[/b]!
+[/list]
+
+[i]Tip: After daily server restarts, your linked thralls reconnect automatically — you do not need to re-link them.[/i]
+
+[hr][/hr]
+
+[h1]3. Best Kindroid App Settings (Recommended!)[/h1]
+
+To get [b]fast replies[/b], clean Local Chat, and reliable in-game actions (without replies getting cut off mid-sentence), set these three fields in your Kindroid settings:
+
+[b]A. Response Directive (Kindroid max: 150 characters)[/b]
+Keep it short — the bridge automatically sends the active tag list in [code][SYSTEM CONTEXT][/code] every turn:
+[code]
+Vivid and concise (2-4 sentences, under 450 chars). Always finish thoughts and end with exact [TAG: value] commands from system context.
+[/code]
+[i](You can add 1–2 personality words at the start, like "Flirty." or "Stoic." — just stay under 150 characters.)[/i]
+
+[b]B. Example Message (Most Important!)[/b]
+Kindroid closely mirrors the length and format of your Example Message. Keep it to one short paragraph ending in [code][CHAT: "..."][/code] plus 1–2 tags:
+
+[i]Base Mod Example:[/i]
+[code]
+*She leans against the doorframe with a sharp grin, resting one hand on her sword hilt.* "Quiet night on the river—almost too quiet. Tell me where we're headed next."
+[CHAT: "Quiet night on the river—almost too quiet. Tell me where we're headed next."]
+[EMOTE: Lean]
+[/code]
+
+[i]With Devious Desires Addon Example:[/i]
+[code]
+*She leans against the doorframe with a sharp grin, resting one hand on her sword hilt.* "Quiet night on the river—almost too quiet. Tell me where we're headed next."
+[CHAT: "Quiet night on the river—almost too quiet. Tell me where we're headed next."]
+[POSE: Lean]
+[FACE: Smile]
+[/code]
+
+[b]Why use [code][CHAT: "..."][/code]?[/b]
+In the Kindroid app, you still see all the rich *action descriptions* and internal thoughts. In Conan Exiles Local Chat, only the clean spoken dialogue inside [code][CHAT: "..."][/code] is broadcasted!
+
+[b]C. Backstory & Key Memories[/b]
+[list]
+[*]Mention that your Kin is a living companion/thrall in the Exiled Lands.
+[*]List the exact in-game names of your character and any other Kin thralls they live with (this makes Kin-to-Kin conversation and partner poses much more natural).
+[*]Do [b]not[/b] paste long tag syntax lists into Backstory — the bridge injects the exact active tags automatically depending on what your thrall is holding and standing near.
+[/list]
+
+[hr][/hr]
+
+[h1]4. What Your Thralls Can Do In-Game[/h1]
+
+You never need to type ugly robot commands — just [b]talk naturally in Local Chat[/b]! Your Kin decides which tags to attach to their reply.
+
+[b]Talking & Multiple Companions[/b]
+[list]
+[*]Address a specific thrall by name (e.g. [i]"Ashley, follow me"[/i] or [i]"Clara, smelt some iron"[/i]) so nearby Kins don't talk over each other.
+[*]Nearby Kins can also talk directly to each other in Local Chat!
+[*]Works seamlessly with both vanilla Local Chat and [b]Tot! Chat 2 Enhanced[/b].
+[/list]
+
+[b]Movement, Combat & Gear[/b]
+[list]
+[*]Ask them to [b]follow[/b], [b]guard[/b], [b]wander[/b], move in a direction ([i]"walk 15 meters north"[/i]), or travel to an Exiled Lands landmark.
+[*]They see their own live backpack inventory and can [b]equip weapons or tools[/b] on request, or change combat stance ([b]Hostile / Passive / Clear[/b]).
+[*]Linked Kindroid thralls automatically get [b]expanded backpack slots[/b] (default [b]20 slots[/b], configurable by the server admin; non-Kin vanilla thralls keep their normal 5 slots and Bearers are never shrunk).
+[/list]
+
+[b]Chairs, Beds & Smart Furniture Interaction[/b]
+[list]
+[*]Thralls see nearby chairs, stools, benches, thrones, beds, campfires, chests, and workstations.
+[*]When told to sit, rest, or sleep (or when choosing a sitting/lying pose), they automatically pick the [b]best unoccupied seat or bed near you[/b] (never stacking two Kins on the same chair), [b]walk naturally over[/b], align facing outward, and then sit or pose!
+[*]If you explicitly ask them to sit on the floor/ground/sand, they sit right on the ground instead.
+[/list]
+
+[b]Native Resource Gathering (v0.4.0+)[/b]
+[list]
+[*]Put a real [b]Pick[/b], [b]Hatchet[/b], or [b]Sickle[/b] in your thrall's backpack and ask them to gather [b]Wood, Stone, Iron, Coal, Brimstone, or Plant Fiber[/b] (e.g. [i]"Clara, go mine some iron"[/i]).
+[*]They equip their tool, walk to real nearby trees, rocks, ore nodes, or bushes, swing their tool with multiplayer animations, break real Conan resource nodes, collect real Conan loot into their backpack, and stop automatically when full (or when you tell them to stop/follow).
+[*]If they don't have a matching tool in their inventory, they won't cheat — give them a Pick/Hatchet/Sickle first!
+[/list]
+
+[b]Real Workstation Crafting & Chest Storage (v0.4.0+)[/b]
+[list]
+[*]When near a Furnace, Campfire, Stove, Blacksmith, Carpenter, Tannery, Cauldron, or Chest, your thrall can:
+  [list]
+  [*][b]Craft real recipes[/b] (e.g. [i]"Clara, smelt 10 iron bars"[/i] or [i]"cook some gruel"[/i]): they walk to the workstation, deposit matching ingredients from their backpack, ignite/start the station if fuel is present, and queue the real Conan recipe!
+  [*][b]Store or take items[/b] (e.g. [i]"put your ironstone in the furnace"[/i] or [i]"grab the iron bars from the chest"[/i]).
+  [/list]
+[/list]
+
+[hr][/hr]
+
+[h1]5. Optional Addon: Devious Desires (3856342142)[/h1]
+
+If your server runs [b]Devious Desires Enhanced (3731681816)[/b], installing [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3856342142]Kinthrall - Devious Desires Addon[/url] unlocks all [b]826 official Devious Desires animations[/b] automatically (zero extra config needed):
+
+[list]
+[*][b]Solo Poses ([code][POSE][/code]):[/b] Standing, sitting, lying, dancing, leaning, musical instruments (e.g. [i]Play Lute[/i]), and bondage/restraint poses.
+[*][b]Layered Arms & Facial Expressions ([code][ARMS][/code], [code][FACE][/code]):[/b] Stack arm poses and expressions (Smile, Wink, Smirk, Tired, Closed Eyes, etc.) on top of any pose or idle stance.
+[*][b]Synced 2-Actor Partner Scenes ([code][PARTNER_POSE][/code]):[/b] Hugs, kisses, carries, cuddles, and interactive scenes with either a Player or another Kin thrall — automatically stops cleanly if either actor moves away.
+[*][b]Smart Walk-to-Furniture & Device Posing:[/b] Chair poses, bed poses, and bondage device poses (Pillory, Cross, Cage, Rack, Shackles, etc.) automatically walk the thrall to the nearest unoccupied matching chair, bed, or device near you before starting the pose!
+[*][b]Equipping Collars / Restraints ([code][EQUIP_ON][/code]):[/b] A thrall can equip collars or restraints from their backpack onto themselves or a partner.
+[/list]
+
+[hr][/hr]
+
+[h1]6. Optional Addon: Songweaver — Bardic Song-Magic (3857742104)[/h1]
+
+[url=https://steamcommunity.com/sharedfiles/filedetails/?id=3857742104]Kinthrall - Songweaver Addon[/url] adds chaotic, literal bardic song-magic powered by an external AI adjudicator (uses [b]zero[/b] Kindroid message quota — works completely free with OpenRouter's free router!).
+
+[b]How Players Cast:[/b]
+Type in Local Chat:
+[code]
+!sing Ring of Fire
+!sing Enter Sandman
+!sing Whiskey in the Jar
+[/code]
+Any song title or lyric works! [b]The Weave[/b] narrates what happens in Local Chat, spawns multiplayer VFX & musical audio, triggers literal world effects (firebursts, lightning, healing, sleep, wind knockback, frost fog, buffs/debuffs, unlocking doors, conjuring vanilla items, summoning temporary critters, or even teleporting the party to a landmark!), and nearby Kins hear the song and react in character!
+
+[b]How Thralls Cast Autonomously ([code][SING: "Song Title"][/code]):[/b]
+Craft one of the two bundled focus items and place it in your thrall's inventory (or equip it):
+[list]
+[*][b]Fendson Vintage Resonator[/b] (crafted at the [b]Improved Carpenter's Bench[/b]) — Wild, dramatic, chaotic bardic lute magic!
+[*][b]Resonance Stone[/b] (crafted at the [b]Thaumaturgy Bench[/b]) — Quiet inventory focus for subtle voice-only resonance magic.
+[/list]
+Once a thrall carries either item, they automatically unlock [code][SING: "Song Title"][/code] and can cast spellsongs on their own or whenever you ask them to play a song!
+
+[hr][/hr]
+
+[h1]7. Host & Single-Player Setup Guide[/h1]
+
+[i]Only needed on the Dedicated Server machine (or your own PC for Single-Player / Co-op).[/i]
+
+[b]Step 1: Install Python 3.11+ & the Kinthrall Bridge[/b]
+Open PowerShell on the server/host PC and run:
+[code]
+git clone https://github.com/goorooj/Kinthrall.git
+cd Kinthrall
+.\install_on_server.ps1
+[/code]
+This creates the virtual environment, installs dependencies, creates [code].env[/code] from [code].env.example[/code], and runs the built-in self-test.
+
+[b]Step 2: Configure [code].env[/code][/b]
+Open [code].env[/code] in Notepad and set your fallback Kindroid API key (and any optional settings):
+[code]
+KINDROID_API_KEY=kn_your_key_here
+HTTP_BRIDGE_ENABLED=true
+HTTP_BRIDGE_HOST=127.0.0.1
+HTTP_BRIDGE_PORT=8765
+
+# Optional v0.4.0 Thrall Gameplay Toggles
+THRALL_INVENTORY_SLOTS=20
+ALLOW_THRALL_GATHERING=true
+ALLOW_THRALL_CRAFTING=true
+ALLOW_FURNITURE_POSE_SNAP=true
+
+# Optional: Songweaver AI Adjudicator (Free OpenRouter Example — zero Kindroid quota!)
+SONGWEAVER_PROVIDER=openrouter
+SONGWEAVER_API_KEY=sk-or-your-openrouter-key
+SONGWEAVER_MODEL=openrouter/free
+[/code]
+[i](Set [code]THRALL_INVENTORY_SLOTS=0[/code] if you prefer vanilla 5 backpack slots for linked Kins too. Songweaver also supports [code]gemini[/code], [code]groq[/code], [code]openai[/code]/xAI Grok/LM Studio, [code]ollama[/code], or offline keyword fallback with no key.)[/i]
+
+[b]Step 3: Whitelist Localhost HTTP ([code]ModHttp.ini[/code])[/b]
+Copy [code]ModHttp.ini[/code] from the Kinthrall folder into:
+[list]
+[*][b]Dedicated Server:[/b] [code]<DedicatedServer>\ConanSandbox\Saved\Config\WindowsServer\ModHttp.ini[/code]
+[*][b]Single-Player / Co-op:[/b] [code]<ConanExiles>\ConanSandbox\Saved\Config\Windows\ModHttp.ini[/code]
+[/list]
+If [code]ModHttp.ini[/code] already exists, append this block (keep the quotes around the URL!):
+[code]
+[ConanKindroidBridge]
+AllowedOrigin="http://127.0.0.1:8765"
+[/code]
+
+[b]Step 4: Start the Bridge, Then Start Conan[/b]
+[code]
+.\start_bridge.ps1
+[/code]
+Verify you see [code]Localhost HTTP bridge listening on http://127.0.0.1:8765[/code], then start your Conan Exiles server or Single-Player game.
+[i](Once addons have registered once, they are saved in [code]active_addons.json[/code], so you can restart or update the Python bridge anytime without restarting the Conan server.)[/i]
+
+[b]Updating the Python Bridge Later:[/b]
+[code]
+git pull
+.\start_bridge.ps1
+[/code]
+
+[hr][/hr]
+
+[h1]8. Troubleshooting & Quick Checks[/h1]
+
+[list]
+[*][b]Check live bridge status:[/b] Open [code]http://127.0.0.1:8765/health[/code] on the host PC to see active addons, registered Kins, and per-Kin Kindroid response times.
+[*][b]Thrall replies are slow or cut off mid-sentence:[/b] Apply the short [b]Response Directive[/b] + [b]Example Message[/b] from Section 3 and do a [b]Chat Break[/b] in the Kindroid app (Kindroid imitates the length of its own recent history).
+[*][b]Two Kins keep chatting back and forth forever:[/b] Set [code]KIN_CHAT_MAX_TURNS=1[/code] or [code]2[/code] in [code].env[/code] and keep [code]NAME_DIRECTED_CHAT=true[/code].
+[*][b]Thrall won't gather resources:[/b] Make sure they actually have a Pick, Hatchet, or Sickle in their inventory (or equipped) and that [code]ALLOW_THRALL_GATHERING=true[/code].
+[*][b]Addon doesn't trigger in-game:[/b] Verify the load order (addons [b]after[/b] [code]ConanKindroidBridge[/code]) and look for [code]Registered optional addon 'devious_desires'[/code] / [code]Registered optional addon 'songweaver'[/code] in the Python bridge console after starting the server.
+[/list]
+
+Have fun exploring the Exiled Lands with your living companions! If you run into any issues or have feature ideas, reply in this thread and share your bridge log snippet.
