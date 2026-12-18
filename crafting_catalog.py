@@ -155,6 +155,8 @@ _SEAT_KEYWORDS: tuple[str, ...] = (
     "bench",
     "throne",
     "couch",
+    "sofa",
+    "loveseat",
     "divan",
     "seat",
     "armchair",
