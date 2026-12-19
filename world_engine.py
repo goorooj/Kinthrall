@@ -2240,12 +2240,15 @@ class WorldEngine:
                         thrall.mode = ThrallMode.AUTONOMOUS
                     thrall.active_pose = ""
                     self._clear_partner_link(thrall)
+                    norm_craft_station = normalize_station_query(
+                        resolved_recipe.station_hint, thrall.nearby_objects
+                    )
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="CRAFT_ITEM",
                             thrall_id=thrall.thrall_id,
                             payload={
-                                "station_query": resolved_recipe.station_hint,
+                                "station_query": norm_craft_station,
                                 "recipe_id": resolved_recipe.recipe_id,
                                 "count": count,
                                 "ingredients_csv": resolved_recipe.ingredients_csv,
