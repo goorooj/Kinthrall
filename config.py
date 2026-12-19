@@ -53,6 +53,8 @@ class BridgeConfig:
     allow_thrall_gathering: bool = True
     allow_thrall_crafting: bool = True
     allow_furniture_pose_snap: bool = True
+    allow_autonomous_task_callbacks: bool = True
+    task_callback_cooldown_sec: float = 15.0
 
     # Optional comma-separated addon IDs to pre-enable (e.g. "devious_desires,songweaver")
     enabled_addons: tuple[str, ...] = ()
@@ -129,6 +131,15 @@ class BridgeConfig:
             .strip()
             .lower()
             in ("1", "true", "yes", "on"),
+            allow_autonomous_task_callbacks=os.getenv(
+                "ENABLE_AUTONOMOUS_TASK_CALLBACKS", "true"
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            task_callback_cooldown_sec=float(
+                os.getenv("TASK_CALLBACK_COOLDOWN_SEC", "15.0")
+            ),
             enabled_addons=tuple(
                 a.strip().lower()
                 for a in os.getenv("ENABLED_ADDONS", "").split(",")

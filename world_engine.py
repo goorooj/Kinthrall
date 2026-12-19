@@ -119,6 +119,8 @@ class WorldEngine:
             allow_teleport=config.songweaver_allow_teleport,
         )
         self._recent_player_sings: dict[tuple[str, str], float] = {}
+        self._pending_gather_after_move: dict[str, tuple[str, str]] = {}
+        self._last_task_callback_ts: dict[str, float] = {}
         self._stop_event = asyncio.Event()
 
     def _load_persisted_addons(self) -> None:
@@ -250,6 +252,12 @@ class WorldEngine:
         nearby_names = [peer.thrall_name for peer, _ in nearby_pairs]
         loc_desc = self.locations.describe_position(thrall.current_pos)
 
+        recipe_hint = (
+            self.crafting_catalog.build_recipe_hint_for_chat(job.prompt)
+            if self.config.allow_thrall_crafting
+            else ""
+        )
+
         full_message = build_system_prompt(
             thrall,
             job.prompt,
@@ -261,6 +269,7 @@ class WorldEngine:
             songweaver_addon_active=self.songweaver_addon_active,
             allow_gathering=self.config.allow_thrall_gathering,
             allow_crafting=self.config.allow_thrall_crafting,
+            recipe_hint=recipe_hint,
         )
 
         # Client-local privacy mode: API key never leaves the owning player's PC.
@@ -460,6 +469,8 @@ class WorldEngine:
             self._handle_pose_event(event, now)
         elif etype == "SPELL_EVENT":
             self._handle_spell_event(event, now)
+        elif etype == "TASK_EVENT":
+            await self._handle_task_event(event, now)
         else:
             logger.warning("Unhandled inbox event type: %s", etype)
 
@@ -709,6 +720,94 @@ class WorldEngine:
 
         thrall.last_active_ts = now
         self.registry.save()
+
+    async def _handle_task_event(self, event: InboxEvent, now: float) -> None:
+        """Handle autonomous task lifecycle callbacks (ARRIVED / GATHER_COMPLETE) from UE5."""
+        thrall_id = self._resolve_event_thrall_id(event)
+        if not thrall_id:
+            return
+        thrall = self.registry.get(thrall_id)
+        if thrall is None:
+            return
+
+        p = event.payload
+        reason = str(p.get("reason") or p.get("task") or "").strip().upper()
+        detail = str(p.get("detail") or "").strip()
+
+        # Sync latest inventory/nearby_objects if bundled on the event
+        if "inventory" in p:
+            thrall.inventory = self._parse_inventory_items(p["inventory"])
+        if "nearby_objects" in p:
+            thrall.nearby_objects = self._parse_inventory_items(p["nearby_objects"])
+
+        if reason == "ARRIVED":
+            dest_name = thrall.target_location_name or detail or self.locations.describe_position(thrall.current_pos)
+            thrall.target_pos = None
+            thrall.target_location_name = None
+            self.registry.save()
+
+            # Fast-path: if [MOVE: Landmark] + [GATHER: X] were chained in one reply, start gathering immediately!
+            queued = self._pending_gather_after_move.pop(thrall.thrall_id, None)
+            if queued is not None and self.config.allow_thrall_gathering:
+                cat, tool_name = queued
+                logger.info(
+                    "Chained gather starting for %s (%s) on arrival at %s: %s (%s)",
+                    thrall.thrall_name,
+                    thrall.thrall_id,
+                    dest_name,
+                    cat,
+                    tool_name,
+                )
+                await self.ipc_bridge.write_commands(
+                    [
+                        OutboxCommand(
+                            command_type="GATHER_RESOURCE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"category": cat, "tool_name": tool_name},
+                        )
+                    ]
+                )
+                return
+
+            if not self.config.allow_autonomous_task_callbacks or not thrall.is_online:
+                return
+            last_cb = self._last_task_callback_ts.get(thrall.thrall_id, 0.0)
+            if (now - last_cb) < self.config.task_callback_cooldown_sec:
+                return
+            self._last_task_callback_ts[thrall.thrall_id] = now
+            self.enqueue_prompt(
+                PromptJob(
+                    thrall_id=thrall.thrall_id,
+                    source="task_arrived",
+                    prompt=(
+                        f"[Autonomous Event: You arrived at {dest_name}. Check your NearbyObjects and Inv, "
+                        "and decide your next step (e.g. [GATHER: ...], [STORE: ...], [TAKE: ...], [CRAFT: ...], or relax).]"
+                    ),
+                    created_ts=now,
+                )
+            )
+            return
+
+        if reason == "GATHER_COMPLETE":
+            if not self.config.allow_autonomous_task_callbacks or not thrall.is_online:
+                return
+            last_cb = self._last_task_callback_ts.get(thrall.thrall_id, 0.0)
+            if (now - last_cb) < self.config.task_callback_cooldown_sec:
+                return
+            self._last_task_callback_ts[thrall.thrall_id] = now
+            res_label = detail or "resources"
+            self.enqueue_prompt(
+                PromptJob(
+                    thrall_id=thrall.thrall_id,
+                    source="task_gather_complete",
+                    prompt=(
+                        f"[Autonomous Event: You finished gathering {res_label} (backpack full or no more reachable nodes nearby). "
+                        "Check your Inv and Landmarks to decide what to do next (e.g. return home with [MOVE: Landmark], "
+                        "[STORE: ...], or [CRAFT: ...]).]"
+                    ),
+                    created_ts=now,
+                )
+            )
 
     async def _handle_player_proximity_update(self, event: InboxEvent) -> None:
         thrall_id = self._resolve_event_thrall_id(event)
@@ -1218,6 +1317,94 @@ class WorldEngine:
 
         thrall.last_active_ts = now
         self.registry.save()
+
+    async def _handle_task_event(self, event: InboxEvent, now: float) -> None:
+        """Handle autonomous task lifecycle callbacks (ARRIVED / GATHER_COMPLETE) from UE5."""
+        thrall_id = self._resolve_event_thrall_id(event)
+        if not thrall_id:
+            return
+        thrall = self.registry.get(thrall_id)
+        if thrall is None:
+            return
+
+        p = event.payload
+        reason = str(p.get("reason") or p.get("task") or "").strip().upper()
+        detail = str(p.get("detail") or "").strip()
+
+        # Sync latest inventory/nearby_objects if bundled on the event
+        if "inventory" in p:
+            thrall.inventory = self._parse_inventory_items(p["inventory"])
+        if "nearby_objects" in p:
+            thrall.nearby_objects = self._parse_inventory_items(p["nearby_objects"])
+
+        if reason == "ARRIVED":
+            dest_name = thrall.target_location_name or detail or self.locations.describe_position(thrall.current_pos)
+            thrall.target_pos = None
+            thrall.target_location_name = None
+            self.registry.save()
+
+            # Fast-path: if [MOVE: Landmark] + [GATHER: X] were chained in one reply, start gathering immediately!
+            queued = self._pending_gather_after_move.pop(thrall.thrall_id, None)
+            if queued is not None and self.config.allow_thrall_gathering:
+                cat, tool_name = queued
+                logger.info(
+                    "Chained gather starting for %s (%s) on arrival at %s: %s (%s)",
+                    thrall.thrall_name,
+                    thrall.thrall_id,
+                    dest_name,
+                    cat,
+                    tool_name,
+                )
+                await self.ipc_bridge.write_commands(
+                    [
+                        OutboxCommand(
+                            command_type="GATHER_RESOURCE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"category": cat, "tool_name": tool_name},
+                        )
+                    ]
+                )
+                return
+
+            if not self.config.allow_autonomous_task_callbacks or not thrall.is_online:
+                return
+            last_cb = self._last_task_callback_ts.get(thrall.thrall_id, 0.0)
+            if (now - last_cb) < self.config.task_callback_cooldown_sec:
+                return
+            self._last_task_callback_ts[thrall.thrall_id] = now
+            self.enqueue_prompt(
+                PromptJob(
+                    thrall_id=thrall.thrall_id,
+                    source="task_arrived",
+                    prompt=(
+                        f"[Autonomous Event: You arrived at {dest_name}. Check your NearbyObjects and Inv, "
+                        "and decide your next step (e.g. [GATHER: ...], [STORE: ...], [TAKE: ...], [CRAFT: ...], or relax).]"
+                    ),
+                    created_ts=now,
+                )
+            )
+            return
+
+        if reason == "GATHER_COMPLETE":
+            if not self.config.allow_autonomous_task_callbacks or not thrall.is_online:
+                return
+            last_cb = self._last_task_callback_ts.get(thrall.thrall_id, 0.0)
+            if (now - last_cb) < self.config.task_callback_cooldown_sec:
+                return
+            self._last_task_callback_ts[thrall.thrall_id] = now
+            res_label = detail or "resources"
+            self.enqueue_prompt(
+                PromptJob(
+                    thrall_id=thrall.thrall_id,
+                    source="task_gather_complete",
+                    prompt=(
+                        f"[Autonomous Event: You finished gathering {res_label} (backpack full or no more reachable nodes nearby). "
+                        "Check your Inv and Landmarks to decide what to do next (e.g. return home with [MOVE: Landmark], "
+                        "[STORE: ...], or [CRAFT: ...]).]"
+                    ),
+                    created_ts=now,
+                )
+            )
         if thrall.is_online:
             self.enqueue_prompt(thrall.thrall_id, " ".join(parts), source="combat_alert")
 
@@ -1948,6 +2135,7 @@ class WorldEngine:
         if self.config.allow_thrall_gathering and action.gather:
             cat = normalize_resource_category(action.gather)
             if cat == "STOP":
+                self._pending_gather_after_move.pop(thrall.thrall_id, None)
                 outbox_cmds.append(
                     OutboxCommand(
                         command_type="GATHER_RESOURCE",
@@ -1970,16 +2158,31 @@ class WorldEngine:
                         thrall.mode = ThrallMode.AUTONOMOUS
                     thrall.active_pose = ""
                     self._clear_partner_link(thrall)
-                    outbox_cmds.append(
-                        OutboxCommand(
-                            command_type="GATHER_RESOURCE",
-                            thrall_id=thrall.thrall_id,
-                            payload={
-                                "category": cat,
-                                "tool_name": tool or "NONE",
-                            },
+                    # If [MOVE: Landmark/Dir] was also issued in the SAME reply, queue gather to start on arrival!
+                    has_chained_move = any(
+                        cmd.command_type == "MOVE_TO" for cmd in outbox_cmds
+                    ) and not (isinstance(action.move_target, str) and action.move_target.upper() == "WANDER")
+                    if has_chained_move:
+                        self._pending_gather_after_move[thrall.thrall_id] = (cat, tool or "NONE")
+                        logger.info(
+                            "Queued chained [GATHER: %s] (%s) for %s to start on arrival at %s",
+                            cat,
+                            tool or "unarmed",
+                            thrall.thrall_name,
+                            thrall.target_location_name or "destination",
                         )
-                    )
+                    else:
+                        self._pending_gather_after_move.pop(thrall.thrall_id, None)
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="GATHER_RESOURCE",
+                                thrall_id=thrall.thrall_id,
+                                payload={
+                                    "category": cat,
+                                    "tool_name": tool or "NONE",
+                                },
+                            )
+                        )
 
         # Workstation / Chest item transfers ([STORE: ...] / [TAKE: ...], supports multiple tags per reply!)
         if self.config.allow_thrall_crafting:

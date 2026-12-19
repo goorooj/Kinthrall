@@ -231,6 +231,7 @@ def build_system_prompt(
     songweaver_addon_active: bool = False,
     allow_gathering: bool = True,
     allow_crafting: bool = True,
+    recipe_hint: str = "",
 ) -> str:
     """Build the full message sent to Kindroid with concise in-world system context.
 
@@ -302,6 +303,7 @@ def build_system_prompt(
                 "  [STORE: ItemName, StationOrChest] or [TAKE: ItemName, StationOrChest] (move items to/from nearby chests or stations)\n"
             )
         landmarks_line = f"Landmarks: {loc_sample}\n" if (include_landmarks and loc_sample) else ""
+        recipe_line = f"{recipe_hint.strip()}\n" if recipe_hint.strip() else ""
         system_block = (
             "[SYSTEM CONTEXT — CONAN EXILES]\n"
             f"You are {thrall.thrall_name}, a living thrall in the Exiled Lands. Stay in character; keep spoken lines vivid and concise.\n"
@@ -311,6 +313,7 @@ def build_system_prompt(
             f"| Stance={thrall.combat_target} | Time={time_of_day} "
             f"| Players={players_note} | Companions={nearby_str}\n"
             f"{landmarks_line}"
+            f"{recipe_line}"
             "Append applicable action tags at the END of your reply:\n"
             '  [CHAT: "Spoken dialogue for local chat"]\n'
             "  [MODE: AUTONOMOUS | FOLLOW | GUARD]\n"

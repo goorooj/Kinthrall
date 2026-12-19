@@ -147,6 +147,7 @@ InboxEventType = Literal[
     "ADDON_REGISTER",
     "POSE_EVENT",
     "SPELL_EVENT",
+    "TASK_EVENT",
 ]
 
 

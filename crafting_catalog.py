@@ -253,13 +253,28 @@ _BONDAGE_KEYWORDS: tuple[str, ...] = (
 _STATION_ID_HINTS: dict[str, str] = {
     "89101": "Furnace",
     "89001": "Campfire",
+    "89010": "Stove",
+    "18509": "Stove",
     "89102": "Blacksmith",
+    "89301": "Blacksmith",
     "89103": "Cauldron",
     "89104": "Tannery",
     "89105": "Armorer",
+    "89201": "Armorer",
+    "18523": "Armorer",
+    "89401": "Carpenter",
+    "89402": "Carpenter",
     "18528": "Carpenter",
-    "18539": "Tannery",
-    "89010": "Stove",
+    "18506": "Dryer",
+    "18505": "Fluid Press",
+    "18504": "Fermentation",
+    "18510": "Grinder",
+    "18512": "Artisan",
+    "18526": "Delving",
+    "18539": "Alchemist",
+    "18543": "Dyer",
+    "18545": "Tinker",
+    "18546": "Casting",
 }
 
 _GROUND_OVERRIDE_RE = re.compile(
@@ -473,7 +488,7 @@ def normalize_station_query(station_query: str, nearby_objects: Iterable[str]) -
     if not raw:
         return "Chest"
     low = raw.lower()
-    objs = [re.sub(r"\s*\(\d+m\)\s*$", "", str(o)).strip() for o in nearby_objects if str(o).strip()]
+    objs = [re.sub(r"\s*\(\d+m[^)]*\)\s*$", "", str(o)).strip() for o in nearby_objects if str(o).strip()]
 
     # 1. Exact/substring match already present in nearby_objects
     for obj in objs:
@@ -492,6 +507,44 @@ def normalize_station_query(station_query: str, nearby_objects: Iterable[str]) -
     return raw
 
 
+_RECIPE_ALIASES: dict[str, str] = {
+    "eisenbarren": "iron bar",
+    "stahlbarren": "steel bar",
+    "gehärteter stahlbarren": "hardened steel bar",
+    "gehaerteter stahlbarren": "hardened steel bar",
+    "sternmetallbarren": "star metal bar",
+    "geformtes holz": "shaped wood",
+    "isoliertes holz": "insulated wood",
+    "trockenholz": "dry wood",
+    "zwirn": "twine",
+    "schnur": "twine",
+    "bogen": "hunting bow",
+    "jagdbogen": "hunting bow",
+    "sternmetallbogen": "star metal bow",
+    "brei": "gruel",
+    "ziegel": "brick",
+    "gehärteter ziegel": "hardened brick",
+    "gehaerteter ziegel": "hardened brick",
+    "leder": "leather",
+    "dickes leder": "thick leather",
+    "seide": "silk",
+    "brot": "bread",
+    "öl": "oil",
+    "teer": "tar",
+    "stahlfeuer": "steelfire",
+    "alchemistische basis": "alchemical base",
+    "glas": "glass",
+    "eisenverstärkung": "iron reinforcement",
+    "stahlverstärkung": "steel reinforcement",
+}
+
+_CRAFT_INTENT_RE = re.compile(
+    r"\b(craft\w*|make|smelt\w*|cook\w*|bake\w*|brew\w*|forge\w*|build\w*|recipe\w*|bow|bar|bars|gruel|brick\w*|leather|wood|twine|steel|iron|"
+    r"herstell\w*|mach\w*|schmelz\w*|koch\w*|back\w*|brau\w*|schmied\w*|rezept\w*|bogen|barren|ziegel|leder|brei|holz|zwirn|schnur|brot|seide)\b",
+    re.IGNORECASE,
+)
+
+
 class ConanCraftingCatalog:
     """Lookup index over Conan Exiles Enhanced's exported ``conan_recipes.json``."""
 
@@ -499,6 +552,7 @@ class ConanCraftingCatalog:
         self.path = catalog_path or _DEFAULT_CATALOG_PATH
         self._recipes: dict[str, dict[str, Any]] = {}
         self._items: dict[str, int] = {}
+        self._item_names_by_id: dict[int, str] = {}
         self._load()
 
     def _load(self) -> None:
@@ -509,6 +563,11 @@ class ConanCraftingCatalog:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self._recipes = data.get("recipes") or {}
             self._items = {str(k).lower(): int(v) for k, v in (data.get("items") or {}).items()}
+            self._item_names_by_id = {}
+            for k, v in self._items.items():
+                # Keep shortest canonical English name per item ID
+                if v not in self._item_names_by_id or len(k) < len(self._item_names_by_id[v]):
+                    self._item_names_by_id[v] = k.title()
             logger.info(
                 "Loaded Conan crafting catalog: %d recipes, %d items from %s",
                 len(self._recipes),
@@ -519,10 +578,11 @@ class ConanCraftingCatalog:
             logger.warning("Failed to load crafting catalog %s: %s", self.path, exc)
 
     def resolve_recipe(self, query: str, station_override: str = "") -> ResolvedRecipe | None:
-        """Resolve a recipe name (exact or fuzzy substring) into a ``ResolvedRecipe``."""
+        """Resolve a recipe name (English or German alias) into a ``ResolvedRecipe``."""
         raw = re.sub(r"\s+", " ", (query or "").strip().lower())
         if not raw or not self._recipes:
             return None
+        raw = _RECIPE_ALIASES.get(raw, raw)
 
         entry = self._recipes.get(raw)
         if entry is None:
@@ -560,6 +620,75 @@ class ConanCraftingCatalog:
             station_hint=st_hint or "ANY",
             ingredient_ids=ing_ids,
         )
+
+    def _station_label_for_entry(self, entry: dict[str, Any]) -> str:
+        raw_st = str(entry.get("stations") or "").strip()
+        first_st = raw_st.split(",")[0].strip() if raw_st else ""
+        if first_st in ("", "0"):
+            return "Hand-craft"
+        return _STATION_ID_HINTS.get(first_st, "Workstation")
+
+    def build_recipe_hint_for_chat(self, text: str) -> str:
+        """Return a compact one-line ``RecipeHint: ...`` when chat mentions crafting a known recipe.
+
+        Includes 1 level of craftable sub-ingredients and their stations so a Kin can see
+        multi-step chains (e.g. Dry Wood -> Insulated Wood -> Star Metal Bow) with zero
+        prompt bloat on non-crafting turns.
+        """
+        if not text or not self._recipes or not _CRAFT_INTENT_RE.search(text):
+            return ""
+        low = re.sub(r"[^\w\s'-]", " ", text.lower())
+        low = re.sub(r"\s+", " ", low).strip()
+        if not low:
+            return ""
+
+        # Check German aliases + English recipe names (word-boundary match; longest phrase wins!)
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        for alias, en_key in _RECIPE_ALIASES.items():
+            if len(alias) >= 3 and re.search(rf"\b{re.escape(alias)}\b", low):
+                ent = self._recipes.get(en_key)
+                if ent:
+                    candidates.append((len(alias) + 10, ent))
+
+        # Common English recipes & multi-word recipe names present in text
+        for rkey, ent in self._recipes.items():
+            if len(rkey) < 4:
+                continue
+            if rkey in low and re.search(rf"\b{re.escape(rkey)}s?\b", low):
+                candidates.append((len(rkey), ent))
+
+        if not candidates:
+            return ""
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        entry = candidates[0][1]
+
+        st_label = self._station_label_for_entry(entry)
+        ing_parts: list[str] = []
+        for ing in (entry.get("ingredients") or ())[:5]:
+            if not isinstance(ing, (list, tuple)) or len(ing) < 2:
+                continue
+            iid, qty = int(ing[0]), int(ing[1])
+            if iid <= 0 or qty <= 0:
+                continue
+            iname = self._item_names_by_id.get(iid, f"Item#{iid}")
+            sub_ent = self._recipes.get(iname.lower())
+            if sub_ent and sub_ent.get("ingredients"):
+                sub_st = self._station_label_for_entry(sub_ent)
+                sub_ings = [
+                    f"{int(si[1])}x {self._item_names_by_id.get(int(si[0]), str(si[0]))}"
+                    for si in (sub_ent.get("ingredients") or ())[:3]
+                    if isinstance(si, (list, tuple)) and len(si) >= 2 and int(si[0]) > 0
+                ]
+                if sub_ings:
+                    ing_parts.append(f"{qty}x {iname} (@ {sub_st}: {' + '.join(sub_ings)})")
+                else:
+                    ing_parts.append(f"{qty}x {iname} (@ {sub_st})")
+            else:
+                ing_parts.append(f"{qty}x {iname}")
+
+        if not ing_parts:
+            return ""
+        return f"RecipeHint: {entry['name']} @ {st_label} needs: {', '.join(ing_parts)}"
 
     def resolve_item_template_id(self, query: str) -> tuple[int, str] | None:
         """Resolve a Conan item name (English or German alias) into ``(template_id, canonical_name)``."""
