@@ -17,6 +17,7 @@ from crafting_catalog import (
     detect_gather_tool,
     infer_furniture_query_for_pose,
     normalize_resource_category,
+    normalize_station_query,
 )
 from dd_poses import STOP_KEYWORDS, DeviousDesiresCatalog
 from ipc_bridge import IPCBridge
@@ -1980,20 +1981,21 @@ class WorldEngine:
                         )
                     )
 
-        # Workstation / Chest item transfers ([STORE: ...] / [TAKE: ...])
+        # Workstation / Chest item transfers ([STORE: ...] / [TAKE: ...], supports multiple tags per reply!)
         if self.config.allow_thrall_crafting:
-            if action.store:
-                item_q, station_q, qty = action.store
+            store_list = action.stores or ([action.store] if action.store else [])
+            for item_q, station_q, qty in store_list:
                 resolved_item = self.crafting_catalog.resolve_item_template_id(item_q)
                 if resolved_item is not None:
                     tpl_id, canon_name = resolved_item
+                    norm_station = normalize_station_query(station_q, thrall.nearby_objects)
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="TRANSFER_ITEM",
                             thrall_id=thrall.thrall_id,
                             payload={
                                 "direction": "STORE",
-                                "station_query": station_q,
+                                "station_query": norm_station,
                                 "item_template_id": tpl_id,
                                 "quantity": qty,
                                 "item_name": canon_name,
@@ -2003,18 +2005,19 @@ class WorldEngine:
                 else:
                     logger.warning("Unknown item %r in [STORE:] for %s.", item_q, thrall.thrall_name)
 
-            if action.take:
-                item_q, station_q, qty = action.take
+            take_list = action.takes or ([action.take] if action.take else [])
+            for item_q, station_q, qty in take_list:
                 resolved_item = self.crafting_catalog.resolve_item_template_id(item_q)
                 if resolved_item is not None:
                     tpl_id, canon_name = resolved_item
+                    norm_station = normalize_station_query(station_q, thrall.nearby_objects)
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="TRANSFER_ITEM",
                             thrall_id=thrall.thrall_id,
                             payload={
                                 "direction": "TAKE",
-                                "station_query": station_q,
+                                "station_query": norm_station,
                                 "item_template_id": tpl_id,
                                 "quantity": qty,
                                 "item_name": canon_name,

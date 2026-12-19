@@ -129,6 +129,8 @@ class ActionCommand(BaseModel):
     craft: tuple[str, int, str] | None = None
     store: tuple[str, str, int] | None = None
     take: tuple[str, str, int] | None = None
+    stores: list[tuple[str, str, int]] = Field(default_factory=list)
+    takes: list[tuple[str, str, int]] = Field(default_factory=list)
     raw_response: str = ""
 
 

@@ -402,6 +402,96 @@ class ResolvedRecipe:
         return ",".join(str(i) for i in self.ingredient_ids) if self.ingredient_ids else "NONE"
 
 
+_ITEM_ALIASES: dict[str, str] = {
+    "stein": "stone",
+    "steine": "stone",
+    "fels": "stone",
+    "holz": "wood",
+    "rinde": "bark",
+    "ast": "branch",
+    "äste": "branch",
+    "aeste": "branch",
+    "faser": "plant fiber",
+    "fasern": "plant fiber",
+    "fiber": "plant fiber",
+    "fibers": "plant fiber",
+    "pflanzenfaser": "plant fiber",
+    "pflanzenfasern": "plant fiber",
+    "samen": "seeds",
+    "seed": "seeds",
+    "eisen": "ironstone",
+    "eisenerz": "ironstone",
+    "eisenstein": "ironstone",
+    "iron": "ironstone",
+    "iron ore": "ironstone",
+    "eisenbarren": "iron bar",
+    "stahl": "steel bar",
+    "stahlbarren": "steel bar",
+    "kohle": "coal",
+    "schwefel": "brimstone",
+    "kristall": "crystal",
+    "kristalle": "crystal",
+    "aloe": "aloe leaves",
+    "beere": "highland berries",
+    "beeren": "highland berries",
+    "berries": "highland berries",
+    "brei": "gruel",
+    "eis": "ice",
+    "leder": "leather",
+    "haut": "hide",
+    "fell": "hide",
+    "knochen": "bone",
+    "harz": "resin",
+    "öl": "oil",
+    "teer": "tar",
+    "ziegel": "brick",
+    "salz": "salt",
+    "fleisch": "savoury flesh",
+    "brot": "bread",
+}
+
+_STATION_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("ofen", ("stove", "furnace", "kiln", "oven", "hearth", "campfire")),
+    ("oven", ("stove", "furnace", "kiln", "oven", "hearth", "campfire")),
+    ("herd", ("stove", "hearth", "campfire", "furnace")),
+    ("furnace", ("furnace", "kiln", "smelter", "stove")),
+    ("stove", ("stove", "hearth", "campfire", "furnace")),
+    ("lagerfeuer", ("campfire", "bonfire", "hearth", "stove")),
+    ("truhe", ("chest", "box", "cupboard", "cabinet", "vault", "crate")),
+    ("kiste", ("chest", "box", "crate", "preservation box")),
+    ("kühlbox", ("preservation box", "preservation", "ice box")),
+    ("kuehlbox", ("preservation box", "preservation", "ice box")),
+    ("box", ("preservation box", "box", "chest")),
+    ("schmiede", ("blacksmith", "forge")),
+    ("werkbank", ("bench", "carpenter", "armorer", "artisan", "tinker")),
+)
+
+
+def normalize_station_query(station_query: str, nearby_objects: Iterable[str]) -> str:
+    """Resolve German or colloquial station names (e.g. 'Oven'/'Ofen') to a nearby station name."""
+    raw = (station_query or "").strip()
+    if not raw:
+        return "Chest"
+    low = raw.lower()
+    objs = [re.sub(r"\s*\(\d+m\)\s*$", "", str(o)).strip() for o in nearby_objects if str(o).strip()]
+
+    # 1. Exact/substring match already present in nearby_objects
+    for obj in objs:
+        if low in obj.lower():
+            return raw
+
+    # 2. Try synonym group (e.g. "Oven" / "Ofen" -> nearby "Improved Stove" or "Furnace")
+    for alias, candidates in _STATION_SYNONYM_GROUPS:
+        if alias in low:
+            for cand in candidates:
+                for obj in objs:
+                    if cand in obj.lower():
+                        return obj
+            return candidates[0].title()
+
+    return raw
+
+
 class ConanCraftingCatalog:
     """Lookup index over Conan Exiles Enhanced's exported ``conan_recipes.json``."""
 
@@ -472,14 +562,15 @@ class ConanCraftingCatalog:
         )
 
     def resolve_item_template_id(self, query: str) -> tuple[int, str] | None:
-        """Resolve a Conan item name into ``(template_id, canonical_name)``."""
+        """Resolve a Conan item name (English or German alias) into ``(template_id, canonical_name)``."""
         raw = re.sub(r"\s+", " ", (query or "").strip().lower())
         if not raw or not self._items:
             return None
+        raw = _ITEM_ALIASES.get(raw, raw)
         if raw in self._items:
-            return self._items[raw], query.strip()
+            return self._items[raw], raw.title()
         if raw.endswith("s") and raw[:-1] in self._items:
-            return self._items[raw[:-1]], query.strip()
+            return self._items[raw[:-1]], raw[:-1].title()
         matches = [(len(k), k, v) for k, v in self._items.items() if raw in k]
         if matches:
             matches.sort(key=lambda t: t[0])

@@ -403,17 +403,47 @@ def _parse_craft_value(value: str) -> tuple[str, int, str] | None:
 
 
 def _parse_transfer_value(value: str) -> tuple[str, str, int] | None:
-    """Parse ``[STORE/TAKE: ItemName, StationOrChest(, Qty)]`` -> ``(item_name, station, qty)``."""
-    parts = [p.strip().strip("\"'") for p in value.split(",") if p.strip()]
+    """Parse ``[STORE/TAKE: ItemName, StationOrChest(, Qty)]`` -> ``(item_name, station, qty)``.
+
+    Accepts both comma (``,``) and pipe (``|``) delimiters, optional ``x50`` / ``50 Item``
+    quantities, and either ``Item, Station, Qty`` or ``Item, Qty, Station`` order.
+    """
+    parts = [p.strip().strip("\"'") for p in re.split(r"[,|]", value) if p.strip()]
     if not parts:
         return None
-    item_name = parts[0]
-    station = parts[1] if len(parts) >= 2 else "Chest"
+    item_raw = parts[0]
     qty = 0  # 0 = move all available
-    if len(parts) >= 3:
-        m_num = re.search(r"\d+", parts[2])
-        if m_num:
-            qty = max(0, int(m_num.group(0)))
+
+    # Support leading or trailing quantity attached to item name ("50 Stone", "Stone x50")
+    m_lead = re.match(r"^(\d+)\s*x?\s+(.+)$", item_raw, re.IGNORECASE)
+    m_trail = re.match(r"^(.+?)\s*[x×]\s*(\d+)$", item_raw, re.IGNORECASE)
+    if m_lead:
+        qty = max(0, int(m_lead.group(1)))
+        item_name = m_lead.group(2).strip()
+    elif m_trail:
+        item_name = m_trail.group(1).strip()
+        qty = max(0, int(m_trail.group(2)))
+    else:
+        item_name = item_raw
+
+    station = "Chest"
+    if len(parts) == 2:
+        if re.fullmatch(r"\d+", parts[1]):
+            qty = max(0, int(parts[1]))
+        else:
+            station = parts[1]
+    elif len(parts) >= 3:
+        if re.fullmatch(r"\d+", parts[1]) and not re.fullmatch(r"\d+", parts[2]):
+            qty = max(0, int(parts[1]))
+            station = parts[2]
+        else:
+            station = parts[1]
+            m_num = re.search(r"\d+", parts[2])
+            if m_num:
+                qty = max(0, int(m_num.group(0)))
+
+    if not item_name:
+        return None
     return (item_name, station, qty)
 
 
@@ -446,6 +476,8 @@ def parse_action_response(
     craft: tuple[str, int, str] | None = None
     store: tuple[str, str, int] | None = None
     take: tuple[str, str, int] | None = None
+    stores: list[tuple[str, str, int]] = []
+    takes: list[tuple[str, str, int]] = []
 
     for match in _TAG_BLOCK_RE.finditer(raw_text):
         tag = match.group("tag").strip().upper()
@@ -494,10 +526,12 @@ def parse_action_response(
             parsed_store = _parse_transfer_value(value)
             if parsed_store is not None:
                 store = parsed_store
+                stores.append(parsed_store)
         elif tag in ("TAKE", "WITHDRAW", "GRAB_FROM"):
             parsed_take = _parse_transfer_value(value)
             if parsed_take is not None:
                 take = parsed_take
+                takes.append(parsed_take)
 
     # Strip every [TAG: ...] block cleanly from spoken prose
     stripped_prose = _TAG_BLOCK_RE.sub("", raw_text)
@@ -529,5 +563,7 @@ def parse_action_response(
         craft=craft,
         store=store,
         take=take,
+        stores=stores,
+        takes=takes,
         raw_response=raw_text,
     )
