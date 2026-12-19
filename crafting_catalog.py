@@ -483,14 +483,14 @@ _ITEM_ALIASES: dict[str, str] = {
 }
 
 _STATION_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("campfire", ("campfire", "bonfire", "grill", "firepit", "fire pit", "hearth", "cooking", "roast")),
-    ("lagerfeuer", ("campfire", "bonfire", "grill", "firepit", "hearth", "stove")),
-    ("grill", ("grill", "campfire", "bonfire", "hearth", "stove")),
-    ("ofen", ("stove", "furnace", "kiln", "oven", "hearth", "grill", "campfire")),
-    ("oven", ("stove", "furnace", "kiln", "oven", "hearth", "grill", "campfire")),
-    ("herd", ("stove", "hearth", "kitchen", "grill", "campfire", "furnace")),
+    ("campfire", ("campfire", "bonfire", "grill", "firepit", "fire pit", "cooking", "roast")),
+    ("lagerfeuer", ("campfire", "bonfire", "grill", "firepit", "fire pit")),
+    ("grill", ("grill", "campfire", "bonfire", "firepit", "fire pit")),
     ("stove", ("stove", "kitchen", "hearth", "oven")),
-    ("furnace", ("furnace", "kiln", "smelter", "foundry", "forge")),
+    ("herd", ("stove", "kitchen", "hearth", "oven")),
+    ("ofen", ("stove", "furnace", "kiln", "oven", "hearth")),
+    ("oven", ("stove", "furnace", "kiln", "oven", "hearth")),
+    ("furnace", ("furnace", "kiln", "smelter", "foundry")),
     ("schmelzofen", ("furnace", "kiln", "smelter", "foundry")),
     ("truhe", ("chest", "box", "cupboard", "cabinet", "vault", "crate")),
     ("kiste", ("chest", "box", "crate", "preservation box")),
@@ -518,10 +518,12 @@ _STATION_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 def build_station_query_spec(station_query: str, nearby_objects: Iterable[str]) -> str:
     """Return a ';'-separated station search spec for UE5 MatchesStationQuery.
 
-    If a nearby placeable already matches *station_query* (or one of its synonyms),
-    its exact clean name is placed first, followed by the full synonym group so UE5's
-    full 25m scan still finds modded stations (e.g. 'Grill') even if >10 placeables
-    caused it to be omitted from ``NearbyObjects``.
+    If *station_query* directly matches an object in *nearby_objects* (e.g. ``Grill``
+    or ``Improved Stove``), returns ONLY that exact clean name so a closer unrelated
+    station can never hijack a targeted ``[TAKE:]`` / ``[STORE:]`` / ``[CRAFT:]``.
+    Otherwise expands via non-overlapping synonyms so UE5's 25m scan still finds
+    modded stations (e.g. ``Campfire`` -> ``Campfire;Bonfire;Grill;Firepit``) even
+    when >10 objects are nearby.
     """
     raw = (station_query or "").strip()
     if not raw:
@@ -536,6 +538,12 @@ def build_station_query_spec(station_query: str, nearby_objects: Iterable[str]) 
         if str(o).strip()
     ]
 
+    # 1. Exact/substring match already present in nearby_objects -> stay strictly targeted!
+    for obj in objs:
+        if low in obj.lower():
+            return obj.replace("|", " ").replace(";", " ").strip()
+
+    # 2. Check synonym group (e.g. "Campfire" -> nearby "Grill", or "Ofen" -> nearby "Improved Stove")
     parts: list[str] = []
     seen: set[str] = set()
 
@@ -545,24 +553,18 @@ def build_station_query_spec(station_query: str, nearby_objects: Iterable[str]) 
             seen.add(t.lower())
             parts.append(t)
 
-    # 1. Exact/substring match already present in nearby_objects
-    for obj in objs:
-        if low in obj.lower():
-            _add(obj)
-            break
-
-    # 2. Match synonym group -> add nearby synonym match first, then all synonyms
     matched_group: tuple[str, ...] | None = None
     for alias, candidates in _STATION_SYNONYM_GROUPS:
         if alias == low or alias in low:
             matched_group = candidates
+            # If one of the synonyms IS already right there in nearby_objects, target it directly!
             for cand in candidates:
                 for obj in objs:
                     if cand in obj.lower():
-                        _add(obj)
-                        break
+                        return obj.replace("|", " ").replace(";", " ").strip()
             break
 
+    # 3. Not seen in NearbyObjects (e.g. >10 objects cap) -> send full ';'-separated alias list
     _add(raw)
     if matched_group:
         for cand in matched_group:

@@ -1933,6 +1933,23 @@ async def test_v040_features() -> None:
             assert gruel_crf[0].payload["recipe_id"] == 13540
             assert gruel_crf[0].payload["ingredients_csv"] == "12001:5,13015:1"
 
+            # Verify [TAKE: Gruel, Grill] NEVER leaks Stove/Improved Stove into station_query!
+            saved_objs = list(clara.nearby_objects)
+            clara.nearby_objects = ["Improved Stove (1m)", "Grill (3m: Gruel x5)"]
+            await engine.apply_action_command(clara, parse_action_response('[CHAT: "Taking gruel!"] [TAKE: Gruel, Grill]'))
+            take_grill = [c for c in await ipc.drain_outbox() if c.command_type == "TRANSFER_ITEM"]
+            assert len(take_grill) == 1
+            assert take_grill[0].payload["station_query"] == "Grill", take_grill[0].payload
+            assert take_grill[0].payload["item_template_id"] == 13540
+            # Even when Grill is NOT in nearby_objects, Grill aliases never include Stove!
+            clara.nearby_objects = ["Improved Stove (1m)"]
+            await engine.apply_action_command(clara, parse_action_response('[CHAT: "Taking gruel!"] [TAKE: Gruel, Grill]'))
+            take_grill2 = [c for c in await ipc.drain_outbox() if c.command_type == "TRANSFER_ITEM"]
+            assert len(take_grill2) == 1
+            assert "Grill" in take_grill2[0].payload["station_query"]
+            assert "Stove" not in take_grill2[0].payload["station_query"]
+            clara.nearby_objects = saved_objs
+
             # 5. Walk-to-furniture DD pose snapping (Chair -> PLAY_POSE_AT, Ground -> PLAY_POSE)
             await engine.apply_action_command(clara, parse_action_response('[CHAT: "Sitting down."] [POSE: Sit Chair Relaxed]'))
             p_cmds = await ipc.drain_outbox()
