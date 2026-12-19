@@ -1940,6 +1940,185 @@ async def test_v040_features() -> None:
             await kindroid.aclose()
 
 
+async def test_personal_landmarks_and_task_callbacks() -> None:
+    """Verify per-player landmarks (!landmark, [MARK:], isolation, persistence) & TASK_EVENT."""
+    logger.info("Running per-player landmarks & TASK_EVENT callback verification...")
+    with tempfile.TemporaryDirectory(prefix="conan_landmarks_") as tmp:
+        tmp_dir = Path(tmp)
+        project_root = Path(__file__).resolve().parent
+        pl_path = tmp_dir / "player_landmarks.json"
+
+        config = BridgeConfig(
+            kindroid_api_key="kn_test_landmarks",
+            ipc_dir=tmp_dir / "ipc",
+            registry_path=tmp_dir / "kin_registry.json",
+            locations_path=project_root / "locations.json",
+            player_landmarks_path=pl_path,
+            log_dir=tmp_dir / "logs",
+            http_bridge_enabled=False,
+            allow_autonomous_task_callbacks=True,
+            task_callback_cooldown_sec=0.0,
+        )
+        locations = LocationDirectory(
+            config.locations_path, player_landmarks_path=config.player_landmarks_path
+        )
+        registry = KinRegistry(config.registry_path)
+        ipc = IPCBridge(config.ipc_dir)
+        kindroid = KindroidClient(
+            api_key=config.kindroid_api_key,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ok")),
+        )
+        engine = WorldEngine(config, registry, locations, kindroid, ipc)
+        try:
+            # Register two Kins owned by two DIFFERENT players on a dedicated server
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="T_PlayerA",
+                    payload={
+                        "thrall_name": "Clara",
+                        "kin_id": "kin_clara",
+                        "owner_steam_id": "SteamPlayerA",
+                        "pos": {"x": 27019.0, "y": 219936.0, "z": -20056.0},
+                        "inventory": ["Star Metal Pickaxe"],
+                    },
+                )
+            )
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="T_PlayerB",
+                    payload={
+                        "thrall_name": "Bjorn",
+                        "kin_id": "kin_bjorn",
+                        "owner_steam_id": "SteamPlayerB",
+                        "pos": {"x": -10000.0, "y": 50000.0, "z": -15000.0},
+                    },
+                )
+            )
+            await ipc.drain_outbox()
+
+            # 1. Player A types "!landmark Iron Mine" in Local Chat (instant, 0 API calls!)
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="T_PlayerA",
+                    payload={"player_name": "Alice", "message": "!landmark Iron Mine"},
+                )
+            )
+            # Duplicate mirror within 3s must be deduplicated cleanly
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="T_PlayerA",
+                    payload={"player_name": "Alice", "message": "!landmark Iron Mine"},
+                )
+            )
+            out1 = await ipc.drain_outbox()
+            assert len(out1) == 1 and out1[0].command_type == "LOCAL_CHAT"
+            assert "Saved landmark 'Iron Mine'" in out1[0].payload["message"]
+            assert engine._prompt_queue.empty(), "!landmark must NOT call Kindroid API"
+
+            # Verify isolation & prompt priority
+            assert locations.names_for("SteamPlayerA")[0] == "Iron Mine"
+            assert "Iron Mine" not in locations.names_for("SteamPlayerB")
+            assert locations.describe_position(
+                Position(x=27019.0, y=219936.0, z=-20056.0), owner_id="SteamPlayerA"
+            ) == "at Iron Mine"
+            assert locations.resolve("Iron Mine", owner_id="SteamPlayerA") is not None
+            assert locations.resolve("Iron Mine", owner_id="SteamPlayerB") is None
+
+            # Verify persistence across bridge restarts
+            reloaded = LocationDirectory(
+                config.locations_path, player_landmarks_path=config.player_landmarks_path
+            )
+            assert reloaded.resolve("iron mine", owner_id="SteamPlayerA") is not None
+
+            # 2. Natural roleplay [MARK: Base] & [UNMARK: Base]
+            from parser import build_system_prompt
+            clara = registry.get("T_PlayerA")
+            assert clara is not None
+            mark_prompt = build_system_prompt(
+                clara,
+                '[Local player Alice says]: "Clara, merk dir diesen Ort als Base"',
+                location_label="at Iron Mine",
+                known_locations=locations.names_for("SteamPlayerA"),
+            )
+            assert "[MARK: PlaceName]" in mark_prompt
+            assert "Landmarks: Iron Mine," in mark_prompt
+
+            clara.current_pos = Position(x=25000.0, y=215000.0, z=-19900.0)
+            parsed_mark = parse_action_response('[CHAT: "Merke ich mir!"] [MARK: Base]')
+            assert parsed_mark.mark_location == "Base"
+            await engine.apply_action_command(clara, parsed_mark)
+            await ipc.drain_outbox()
+            assert locations.names_for("SteamPlayerA")[:2] == ["Base", "Iron Mine"]
+
+            # 3. Chained [MOVE: Iron Mine] + [GATHER: Iron] -> ARRIVED triggers immediate GATHER_RESOURCE!
+            clara.nearby_players_count = 1
+            await engine.apply_action_command(
+                clara,
+                parse_action_response('[CHAT: "Heading to the Iron Mine!"] [MOVE: Iron Mine] [GATHER: Iron]'),
+            )
+            move_cmds = await ipc.drain_outbox()
+            assert any(
+                c.command_type == "MOVE_TO" and c.payload.get("location_name") == "Iron Mine"
+                for c in move_cmds
+            )
+            assert not any(c.command_type == "GATHER_RESOURCE" for c in move_cmds)
+
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="TASK_EVENT",
+                    thrall_id="T_PlayerA",
+                    payload={"reason": "ARRIVED", "detail": ""},
+                )
+            )
+            arr_cmds = await ipc.drain_outbox()
+            assert any(
+                c.command_type == "GATHER_RESOURCE" and c.payload.get("category") == "IRON"
+                for c in arr_cmds
+            )
+
+            # 4. GATHER_COMPLETE enqueues an autonomous prompt cleanly (no TypeError!)
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="TASK_EVENT",
+                    thrall_id="T_PlayerA",
+                    payload={"reason": "GATHER_COMPLETE", "detail": "IRON"},
+                )
+            )
+            assert not engine._prompt_queue.empty()
+            queued_jobs = engine._pending_by_thrall.get("T_PlayerA", [])
+            assert queued_jobs and queued_jobs[-1].source == "task_gather_complete"
+
+            # 5. !landmarks list & !dellandmark delete
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="T_PlayerA",
+                    payload={"player_name": "Alice", "message": "!landmarks"},
+                )
+            )
+            out_list = await ipc.drain_outbox()
+            assert len(out_list) == 1 and "Base" in out_list[0].payload["message"] and "Iron Mine" in out_list[0].payload["message"]
+
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="T_PlayerA",
+                    payload={"player_name": "Alice", "message": "!dellandmark Base"},
+                )
+            )
+            out_del = await ipc.drain_outbox()
+            assert len(out_del) == 1 and "Removed landmark 'Base'" in out_del[0].payload["message"]
+            assert locations.resolve("Base", owner_id="SteamPlayerA") is None
+
+            logger.info("PASS: Per-player landmarks (!landmark/!landmarks/!dellandmark/[MARK:], isolation, persistence) & TASK_EVENT callbacks verified.")
+        finally:
+            await kindroid.aclose()
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     await test_kindroid_http_client_retries_and_cooldown()
@@ -1950,6 +2129,7 @@ async def run_all_tests() -> None:
     await test_prompt_coalescing_name_routing_and_latency()
     await test_songweaver_addon()
     await test_v040_features()
+    await test_personal_landmarks_and_task_callbacks()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 

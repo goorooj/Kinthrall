@@ -24,6 +24,7 @@ class BridgeConfig:
     registry_path: Path = Path("./kin_registry.json")
     key_vault_path: Path = Path("./player_api_keys.json")
     locations_path: Path = Path("./locations.json")
+    player_landmarks_path: Path = Path("./player_landmarks.json")
     log_dir: Path = Path("./logs")
     log_level: str = "INFO"
 
@@ -97,6 +98,9 @@ class BridgeConfig:
             registry_path=_resolve_path("REGISTRY_PATH", "./kin_registry.json"),
             key_vault_path=_resolve_path("KEY_VAULT_PATH", "./player_api_keys.json"),
             locations_path=_resolve_path("LOCATIONS_PATH", "./locations.json"),
+            player_landmarks_path=_resolve_path(
+                "PLAYER_LANDMARKS_PATH", "./player_landmarks.json"
+            ),
             log_dir=_resolve_path("LOG_DIR", "./logs"),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             heartbeat_interval_sec=float(os.getenv("HEARTBEAT_INTERVAL_SEC", "900")),

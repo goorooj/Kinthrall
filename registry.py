@@ -45,16 +45,46 @@ def atomic_write_json(path: Path, payload: Any, *, retries: int = 5) -> None:
 
 def _normalize_key(name: str) -> str:
     """Normalize a location name for case/punctuation-insensitive matching."""
-    return re.sub(r"[^a-z0-9]+", "", name.lower())
+    return re.sub(r"[^a-z0-9äöüß]+", "", name.lower())
+
+
+def _normalize_owner_id(owner_id: str | None) -> str:
+    """Normalize an owner Steam/account identifier for per-player landmark storage."""
+    cleaned = (owner_id or "").strip()
+    return cleaned if cleaned else "default"
+
+
+def _sanitize_landmark_name(raw: str) -> str:
+    """Clean a user- or Kin-provided landmark name (max 40 chars, no commas/brackets)."""
+    cleaned = raw.strip().strip("\"'`[]()")
+    cleaned = re.sub(r"[,;\r\n\t]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > 40:
+        cleaned = cleaned[:40].rstrip()
+    return cleaned
+
+
+_RESERVED_LANDMARK_KEYS = frozenset(
+    {"wander", "stop", "none", "clear", "cancel", "here", "list", "delete", "remove"}
+)
 
 
 class LocationDirectory:
-    """Named Conan Exiles Exiled Lands locations mapped to UE (X, Y, Z) coordinates."""
+    """Named Exiled Lands locations + per-player saved personal landmarks."""
 
-    def __init__(self, locations_path: Path) -> None:
+    MAX_LANDMARKS_PER_OWNER = 25
+
+    def __init__(
+        self,
+        locations_path: Path,
+        *,
+        player_landmarks_path: Path | None = None,
+    ) -> None:
         self.locations_path = locations_path
+        self.player_landmarks_path = player_landmarks_path
         self._locations: dict[str, Position] = {}
         self._normalized_index: dict[str, str] = {}
+        self._personal: dict[str, dict[str, Position]] = {}
         self.load()
 
     def load(self) -> None:
@@ -62,36 +92,201 @@ class LocationDirectory:
             logger.warning("Locations file not found at %s", self.locations_path)
             self._locations = {}
             self._normalized_index = {}
+        else:
+            with self.locations_path.open("r", encoding="utf-8") as fh:
+                raw: dict[str, dict[str, float]] = json.load(fh)
+
+            self._locations = {
+                name: Position.model_validate(coords) for name, coords in raw.items()
+            }
+            self._normalized_index = {
+                _normalize_key(name): name for name in self._locations
+            }
+            logger.info(
+                "Loaded %d Exiled Lands locations from %s",
+                len(self._locations),
+                self.locations_path,
+            )
+
+        self._load_personal()
+
+    def _load_personal(self) -> None:
+        self._personal = {}
+        if self.player_landmarks_path is None or not self.player_landmarks_path.exists():
+            return
+        try:
+            raw_text = self.player_landmarks_path.read_text(encoding="utf-8").strip()
+            if not raw_text:
+                return
+            raw_data = json.loads(raw_text)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Failed to load personal landmarks from %s (%s); starting empty.",
+                self.player_landmarks_path,
+                exc,
+            )
             return
 
-        with self.locations_path.open("r", encoding="utf-8") as fh:
-            raw: dict[str, dict[str, float]] = json.load(fh)
+        if not isinstance(raw_data, dict):
+            return
 
-        self._locations = {
-            name: Position.model_validate(coords) for name, coords in raw.items()
+        total = 0
+        for owner_key, places in raw_data.items():
+            if not isinstance(places, dict):
+                continue
+            bucket: dict[str, Position] = {}
+            for pname, coords in places.items():
+                try:
+                    clean_name = _sanitize_landmark_name(str(pname))
+                    if clean_name:
+                        bucket[clean_name] = Position.model_validate(coords)
+                        total += 1
+                except Exception:
+                    continue
+            if bucket:
+                self._personal[_normalize_owner_id(str(owner_key))] = bucket
+        if total:
+            logger.info(
+                "Loaded %d personal player landmark(s) across %d owner(s) from %s",
+                total,
+                len(self._personal),
+                self.player_landmarks_path,
+            )
+
+    def _save_personal(self) -> None:
+        if self.player_landmarks_path is None:
+            return
+        payload = {
+            owner_key: {name: pos.model_dump() for name, pos in places.items()}
+            for owner_key, places in self._personal.items()
+            if places
         }
-        self._normalized_index = {
-            _normalize_key(name): name for name in self._locations
-        }
-        logger.info(
-            "Loaded %d Exiled Lands locations from %s",
-            len(self._locations),
-            self.locations_path,
-        )
+        atomic_write_json(self.player_landmarks_path, payload)
 
     @property
     def names(self) -> list[str]:
         return list(self._locations.keys())
 
-    def resolve(self, query: str) -> tuple[str, Position] | None:
-        """Resolve a location name (exact, case-insensitive, or substring match)."""
+    def personal_landmarks(self, owner_id: str | None = None) -> dict[str, Position]:
+        """Return a copy of the saved personal landmarks for *owner_id*."""
+        bucket = self._personal.get(_normalize_owner_id(owner_id), {})
+        return {name: pos.model_copy() for name, pos in bucket.items()}
+
+    def names_for(self, owner_id: str | None = None) -> list[str]:
+        """Return landmark names with *owner_id*'s personal landmarks prioritized first."""
+        personal_bucket = self._personal.get(_normalize_owner_id(owner_id), {})
+        result: list[str] = list(personal_bucket.keys())
+        seen_norms = {_normalize_key(name) for name in result}
+        for name in self._locations:
+            if _normalize_key(name) not in seen_norms:
+                result.append(name)
+        return result
+
+    def set_personal(
+        self,
+        owner_id: str | None,
+        name: str,
+        pos: Position,
+    ) -> tuple[bool, str]:
+        """Save or update a personal landmark for *owner_id* at *pos*.
+
+        Returns ``(True, canonical_name)`` on success or ``(False, error_message)``.
+        Newly saved/updated landmarks are moved to the front so they appear first
+        in the Kin's ``Landmarks:`` prompt.
+        """
+        clean_name = _sanitize_landmark_name(name)
+        norm = _normalize_key(clean_name)
+        if not clean_name or not norm or norm in _RESERVED_LANDMARK_KEYS:
+            return False, "Please provide a valid landmark name (e.g. Iron Mine or Home)."
+
+        owner_key = _normalize_owner_id(owner_id)
+        bucket = self._personal.setdefault(owner_key, {})
+
+        # Overwrite existing entry with same normalized key (case-insensitive)
+        existing_key = next(
+            (k for k in bucket if _normalize_key(k) == norm),
+            None,
+        )
+        if existing_key is None and len(bucket) >= self.MAX_LANDMARKS_PER_OWNER:
+            return (
+                False,
+                f"Landmark limit reached ({self.MAX_LANDMARKS_PER_OWNER}). "
+                "Remove one with !dellandmark <Name> first.",
+            )
+
+        reordered: dict[str, Position] = {clean_name: pos.model_copy()}
+        for k, v in bucket.items():
+            if k != existing_key:
+                reordered[k] = v
+        self._personal[owner_key] = reordered
+        self._save_personal()
+        return True, clean_name
+
+    def remove_personal(self, owner_id: str | None, query: str) -> str | None:
+        """Delete a matching personal landmark for *owner_id* and return its removed name."""
+        clean_query = _sanitize_landmark_name(query)
+        norm = _normalize_key(clean_query)
+        if not norm:
+            return None
+
+        owner_key = _normalize_owner_id(owner_id)
+        bucket = self._personal.get(owner_key)
+        if not bucket:
+            return None
+
+        target_key: str | None = None
+        if clean_query in bucket:
+            target_key = clean_query
+        else:
+            for k in bucket:
+                if _normalize_key(k) == norm:
+                    target_key = k
+                    break
+        if target_key is None:
+            for k in bucket:
+                kn = _normalize_key(k)
+                if norm in kn or kn in norm:
+                    target_key = k
+                    break
+
+        if target_key is None:
+            return None
+
+        bucket.pop(target_key, None)
+        if not bucket:
+            self._personal.pop(owner_key, None)
+        self._save_personal()
+        return target_key
+
+    def resolve(
+        self,
+        query: str,
+        *,
+        owner_id: str | None = None,
+    ) -> tuple[str, Position] | None:
+        """Resolve a location name: checks *owner_id*'s personal landmarks first, then global."""
         if not query:
             return None
 
+        norm = _normalize_key(query)
+
+        # 1. Check owner's personal landmarks first (exact -> normalized -> substring)
+        if owner_id is not None or "default" in self._personal:
+            bucket = self._personal.get(_normalize_owner_id(owner_id), {})
+            if query in bucket:
+                return query, bucket[query].model_copy()
+            for pname, ppos in bucket.items():
+                if norm and _normalize_key(pname) == norm:
+                    return pname, ppos.model_copy()
+            for pname, ppos in bucket.items():
+                pnorm = _normalize_key(pname)
+                if norm and pnorm and (norm in pnorm or pnorm in norm):
+                    return pname, ppos.model_copy()
+
+        # 2. Fall back to global Exiled Lands landmarks
         if query in self._locations:
             return query, self._locations[query].model_copy()
 
-        norm = _normalize_key(query)
         canonical = self._normalized_index.get(norm)
         if canonical is not None:
             return canonical, self._locations[canonical].model_copy()
@@ -103,13 +298,24 @@ class LocationDirectory:
 
         return None
 
-    def nearest_location(self, pos: Position) -> tuple[str, float]:
+    def nearest_location(
+        self,
+        pos: Position,
+        *,
+        owner_id: str | None = None,
+    ) -> tuple[str, float]:
         """Return ``(nearest_landmark_name, distance_in_ue_units)`` for *pos*."""
-        if not self._locations:
+        personal_bucket = self._personal.get(_normalize_owner_id(owner_id), {})
+        if not self._locations and not personal_bucket:
             return ("Exiled Lands Wilderness", 0.0)
 
         best_name = "Exiled Lands Wilderness"
         best_dist = float("inf")
+        for name, loc_pos in personal_bucket.items():
+            dist = pos.distance_to(loc_pos)
+            if dist < best_dist:
+                best_dist = dist
+                best_name = name
         for name, loc_pos in self._locations.items():
             dist = pos.distance_to(loc_pos)
             if dist < best_dist:
@@ -117,11 +323,18 @@ class LocationDirectory:
                 best_name = name
         return best_name, best_dist
 
-    def describe_position(self, pos: Position) -> str:
+    def describe_position(
+        self,
+        pos: Position,
+        *,
+        owner_id: str | None = None,
+    ) -> str:
         """Human-readable location description for AI context prompts."""
-        name, dist = self.nearest_location(pos)
+        personal_bucket = self._personal.get(_normalize_owner_id(owner_id), {})
+        name, dist = self.nearest_location(pos, owner_id=owner_id)
         meters = dist / 100.0
-        if dist <= 15000.0:
+        at_threshold = 2500.0 if name in personal_bucket else 15000.0
+        if dist <= at_threshold:
             return f"at {name}"
         return f"near {name} (~{meters:.0f}m away)"
 

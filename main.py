@@ -34,7 +34,10 @@ async def run_service(config: BridgeConfig) -> None:
             "Configure a valid kn_ key in .env before connecting live thralls."
         )
 
-    locations = LocationDirectory(config.locations_path)
+    locations = LocationDirectory(
+        config.locations_path,
+        player_landmarks_path=config.player_landmarks_path,
+    )
     registry = KinRegistry(config.registry_path)
     key_vault = KeyVault(config.key_vault_path)
     ipc_bridge = IPCBridge(

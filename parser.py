@@ -219,6 +219,20 @@ def _format_compact_objects(objects: Iterable[str], max_items: int) -> str:
     return ", ".join(shown)
 
 
+_LANDMARK_CHAT_RE = re.compile(
+    r"\b("
+    r"landmark|waypoint|pin\s+this|mark\s+this|save\s+this|remember\s+this|remember\s+the\s+(?:spot|place|location)"
+    r"|forget\s+(?:the\s+)?landmark|remove\s+landmark|delete\s+landmark"
+    r"|merk(?:e)?\s+dir|speicher|wegpunkt|ort\s+merken|stelle\s+merken|platz\s+merken|vergiss\s+den\s+ort"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _chat_mentions_landmark(text: str) -> bool:
+    return bool(text and _LANDMARK_CHAT_RE.search(text))
+
+
 def build_system_prompt(
     thrall: ThrallRecord,
     event_prompt: str,
@@ -247,7 +261,7 @@ def build_system_prompt(
     nearby_list = list(nearby_kins)
     nearby_str = ", ".join(nearby_list) if nearby_list else "None"
 
-    loc_sample = ", ".join(list(known_locations)[:8])
+    loc_sample = ", ".join(list(known_locations)[:10])
     travel_status = (
         f"Traveling toward {thrall.target_location_name or thrall.target_pos.format_short()}"
         if thrall.target_pos is not None
@@ -303,6 +317,12 @@ def build_system_prompt(
                 "  [STORE: ItemName, StationOrChest] or [TAKE: ItemName, StationOrChest] (move items to/from nearby chests or stations)\n"
             )
         landmarks_line = f"Landmarks: {loc_sample}\n" if (include_landmarks and loc_sample) else ""
+        mark_tags = (
+            "  [MARK: PlaceName] or [UNMARK: PlaceName] "
+            "(save your current coordinates as a named personal landmark, or remove one)\n"
+            if _chat_mentions_landmark(clean_event)
+            else ""
+        )
         recipe_line = f"{recipe_hint.strip()}\n" if recipe_hint.strip() else ""
         system_block = (
             "[SYSTEM CONTEXT — CONAN EXILES]\n"
@@ -324,6 +344,7 @@ def build_system_prompt(
             f"{songweaver_tags}"
             f"{gather_tags}"
             f"{craft_tags}"
+            f"{mark_tags}"
             "  [EQUIP: WeaponOrToolName] | [TARGET: Hostile | Passive | Clear]\n"
             "Only include tags you want to perform. Sit/bed/device poses auto-walk to an unoccupied seat/bed/device near the player if one is nearby.\n"
             "[END SYSTEM CONTEXT]\n\n"
@@ -481,6 +502,8 @@ def parse_action_response(
     take: tuple[str, str, int] | None = None
     stores: list[tuple[str, str, int]] = []
     takes: list[tuple[str, str, int]] = []
+    mark_location: str | None = None
+    unmark_location: str | None = None
 
     for match in _TAG_BLOCK_RE.finditer(raw_text):
         tag = match.group("tag").strip().upper()
@@ -535,6 +558,10 @@ def parse_action_response(
             if parsed_take is not None:
                 take = parsed_take
                 takes.append(parsed_take)
+        elif tag in ("MARK", "LANDMARK", "SAVE_LANDMARK", "SAVE_LOCATION", "REMEMBER_PLACE", "PIN"):
+            mark_location = value
+        elif tag in ("UNMARK", "FORGET_LANDMARK", "DELETE_LANDMARK", "REMOVE_LANDMARK"):
+            unmark_location = value
 
     # Strip every [TAG: ...] block cleanly from spoken prose
     stripped_prose = _TAG_BLOCK_RE.sub("", raw_text)
@@ -568,5 +595,7 @@ def parse_action_response(
         take=take,
         stores=stores,
         takes=takes,
+        mark_location=mark_location,
+        unmark_location=unmark_location,
         raw_response=raw_text,
     )

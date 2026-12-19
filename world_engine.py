@@ -119,6 +119,7 @@ class WorldEngine:
             allow_teleport=config.songweaver_allow_teleport,
         )
         self._recent_player_sings: dict[tuple[str, str], float] = {}
+        self._recent_landmark_cmds: dict[tuple[str, str], float] = {}
         self._pending_gather_after_move: dict[str, tuple[str, str]] = {}
         self._last_task_callback_ts: dict[str, float] = {}
         self._stop_event = asyncio.Event()
@@ -250,7 +251,9 @@ class WorldEngine:
             only_online=True,
         )
         nearby_names = [peer.thrall_name for peer, _ in nearby_pairs]
-        loc_desc = self.locations.describe_position(thrall.current_pos)
+        loc_desc = self.locations.describe_position(
+            thrall.current_pos, owner_id=thrall.owner_steam_id
+        )
 
         recipe_hint = (
             self.crafting_catalog.build_recipe_hint_for_chat(job.prompt)
@@ -263,7 +266,7 @@ class WorldEngine:
             job.prompt,
             location_label=loc_desc,
             nearby_kins=nearby_names,
-            known_locations=self.locations.names,
+            known_locations=self.locations.names_for(thrall.owner_steam_id),
             time_of_day=current_time_of_day(),
             dd_addon_active=self.dd_addon_active,
             songweaver_addon_active=self.songweaver_addon_active,
@@ -721,94 +724,6 @@ class WorldEngine:
         thrall.last_active_ts = now
         self.registry.save()
 
-    async def _handle_task_event(self, event: InboxEvent, now: float) -> None:
-        """Handle autonomous task lifecycle callbacks (ARRIVED / GATHER_COMPLETE) from UE5."""
-        thrall_id = self._resolve_event_thrall_id(event)
-        if not thrall_id:
-            return
-        thrall = self.registry.get(thrall_id)
-        if thrall is None:
-            return
-
-        p = event.payload
-        reason = str(p.get("reason") or p.get("task") or "").strip().upper()
-        detail = str(p.get("detail") or "").strip()
-
-        # Sync latest inventory/nearby_objects if bundled on the event
-        if "inventory" in p:
-            thrall.inventory = self._parse_inventory_items(p["inventory"])
-        if "nearby_objects" in p:
-            thrall.nearby_objects = self._parse_inventory_items(p["nearby_objects"])
-
-        if reason == "ARRIVED":
-            dest_name = thrall.target_location_name or detail or self.locations.describe_position(thrall.current_pos)
-            thrall.target_pos = None
-            thrall.target_location_name = None
-            self.registry.save()
-
-            # Fast-path: if [MOVE: Landmark] + [GATHER: X] were chained in one reply, start gathering immediately!
-            queued = self._pending_gather_after_move.pop(thrall.thrall_id, None)
-            if queued is not None and self.config.allow_thrall_gathering:
-                cat, tool_name = queued
-                logger.info(
-                    "Chained gather starting for %s (%s) on arrival at %s: %s (%s)",
-                    thrall.thrall_name,
-                    thrall.thrall_id,
-                    dest_name,
-                    cat,
-                    tool_name,
-                )
-                await self.ipc_bridge.write_commands(
-                    [
-                        OutboxCommand(
-                            command_type="GATHER_RESOURCE",
-                            thrall_id=thrall.thrall_id,
-                            payload={"category": cat, "tool_name": tool_name},
-                        )
-                    ]
-                )
-                return
-
-            if not self.config.allow_autonomous_task_callbacks or not thrall.is_online:
-                return
-            last_cb = self._last_task_callback_ts.get(thrall.thrall_id, 0.0)
-            if (now - last_cb) < self.config.task_callback_cooldown_sec:
-                return
-            self._last_task_callback_ts[thrall.thrall_id] = now
-            self.enqueue_prompt(
-                PromptJob(
-                    thrall_id=thrall.thrall_id,
-                    source="task_arrived",
-                    prompt=(
-                        f"[Autonomous Event: You arrived at {dest_name}. Check your NearbyObjects and Inv, "
-                        "and decide your next step (e.g. [GATHER: ...], [STORE: ...], [TAKE: ...], [CRAFT: ...], or relax).]"
-                    ),
-                    created_ts=now,
-                )
-            )
-            return
-
-        if reason == "GATHER_COMPLETE":
-            if not self.config.allow_autonomous_task_callbacks or not thrall.is_online:
-                return
-            last_cb = self._last_task_callback_ts.get(thrall.thrall_id, 0.0)
-            if (now - last_cb) < self.config.task_callback_cooldown_sec:
-                return
-            self._last_task_callback_ts[thrall.thrall_id] = now
-            res_label = detail or "resources"
-            self.enqueue_prompt(
-                PromptJob(
-                    thrall_id=thrall.thrall_id,
-                    source="task_gather_complete",
-                    prompt=(
-                        f"[Autonomous Event: You finished gathering {res_label} (backpack full or no more reachable nodes nearby). "
-                        "Check your Inv and Landmarks to decide what to do next (e.g. return home with [MOVE: Landmark], "
-                        "[STORE: ...], or [CRAFT: ...]).]"
-                    ),
-                    created_ts=now,
-                )
-            )
-
     async def _handle_player_proximity_update(self, event: InboxEvent) -> None:
         thrall_id = self._resolve_event_thrall_id(event)
         if not thrall_id:
@@ -956,6 +871,17 @@ class WorldEngine:
                 )
                 return
 
+        # In-game personal landmark chat commands (!landmark <Name>, !landmarks, !dellandmark <Name>)
+        lm_cmd = self._extract_landmark_command(message)
+        if lm_cmd is not None:
+            await self._handle_player_landmark_command(
+                event=event,
+                player_name=player_name,
+                action_kind=lm_cmd[0],
+                arg=lm_cmd[1],
+            )
+            return
+
         recipients: list[ThrallRecord] = []
         explicit_id = self._resolve_event_thrall_id(event)
         if explicit_id:
@@ -1050,6 +976,147 @@ class WorldEngine:
                 source="player_chat",
             )
         self.registry.save()
+
+    @staticmethod
+    def _extract_landmark_command(message: str) -> tuple[str, str] | None:
+        """Parse instant player landmark chat commands (!landmark / !landmarks / !dellandmark)."""
+        text = message.strip()
+        if not text or text[0] not in ("!", "/"):
+            return None
+        m_list = re.match(
+            r"^[!/](?:landmarks|orte|wegpunkte)\s*$",
+            text,
+            re.IGNORECASE,
+        )
+        if m_list:
+            return ("list", "")
+        m_del = re.match(
+            r"^[!/](?:dellandmark|deletelandmark|rmlandmark|unmark|delort|delwegpunkt)\s+(.+)$",
+            text,
+            re.IGNORECASE,
+        )
+        if m_del:
+            return ("delete", m_del.group(1).strip())
+        m_save = re.match(
+            r"^[!/](?:landmark|saveplace|mark|pin|ort|wegpunkt)\s+(.+)$",
+            text,
+            re.IGNORECASE,
+        )
+        if m_save:
+            return ("save", m_save.group(1).strip())
+        return None
+
+    async def _handle_player_landmark_command(
+        self,
+        *,
+        event: InboxEvent,
+        player_name: str,
+        action_kind: str,
+        arg: str,
+    ) -> None:
+        """Execute !landmark / !landmarks / !dellandmark directly in the bridge (0 API calls)."""
+        p = event.payload
+        dedup_key = (player_name.strip().lower(), f"{action_kind}:{arg.strip().lower()}")
+        mono_now = time.monotonic()
+        for k in [k for k, ts in self._recent_landmark_cmds.items() if mono_now - ts > 5.0]:
+            self._recent_landmark_cmds.pop(k, None)
+        last_seen = self._recent_landmark_cmds.get(dedup_key)
+        if last_seen is not None and (mono_now - last_seen) < 3.0:
+            return
+        self._recent_landmark_cmds[dedup_key] = mono_now
+
+        anchor_thrall: ThrallRecord | None = None
+        explicit_id = self._resolve_event_thrall_id(event)
+        if explicit_id:
+            anchor_thrall = self.registry.get(explicit_id)
+
+        pos: Position | None = None
+        if isinstance(p.get("pos"), dict):
+            try:
+                pos = Position.model_validate(p["pos"])
+            except Exception:
+                pos = None
+        if anchor_thrall is None:
+            if pos is not None:
+                near = self.registry.find_nearby(pos, self.config.kin_chat_radius_units)
+                if near:
+                    anchor_thrall = near[0][0]
+            if anchor_thrall is None:
+                candidates = [rec for rec in self.registry.all() if rec.nearby_players_count > 0]
+                if candidates:
+                    anchor_thrall = candidates[0]
+
+        if anchor_thrall is None:
+            logger.info(
+                "Landmark command %s %r from %r ignored: no nearby registered Kin.",
+                action_kind,
+                arg,
+                player_name,
+            )
+            return
+
+        effective_pos = pos or anchor_thrall.current_pos
+        owner_id = str(p.get("owner_steam_id") or anchor_thrall.owner_steam_id or "").strip()
+
+        if action_kind == "save":
+            ok, res = self.locations.set_personal(owner_id, arg, effective_pos)
+            if ok:
+                reply = (
+                    f"Saved landmark '{res}' at {effective_pos.format_short()}. "
+                    f"You can ask me to go to {res} anytime!"
+                )
+                logger.info(
+                    "Player %r saved personal landmark %r for owner=%r at %s via %s",
+                    player_name,
+                    res,
+                    owner_id,
+                    effective_pos.format_short(),
+                    anchor_thrall.thrall_name,
+                )
+            else:
+                reply = res
+        elif action_kind == "delete":
+            removed = self.locations.remove_personal(owner_id, arg)
+            if removed is not None:
+                reply = f"Removed landmark '{removed}'."
+                logger.info(
+                    "Player %r removed personal landmark %r for owner=%r via %s",
+                    player_name,
+                    removed,
+                    owner_id,
+                    anchor_thrall.thrall_name,
+                )
+            else:
+                reply = f"No saved landmark matching '{arg}' found. Type !landmarks to list yours."
+        else:
+            places = self.locations.personal_landmarks(owner_id)
+            if not places:
+                reply = (
+                    "No personal landmarks saved yet. Stand near me and type "
+                    "!landmark <Name> (e.g. !landmark Iron Mine) to save this spot."
+                )
+            else:
+                entries = [
+                    f"{name} ({effective_pos.distance_to(lpos) / 100.0:.0f}m)"
+                    for name, lpos in places.items()
+                ]
+                reply = "Saved landmarks: " + ", ".join(entries[:12])
+                if len(entries) > 12:
+                    reply += f" (+{len(entries) - 12} more)"
+
+        await self.ipc_bridge.write_commands(
+            [
+                OutboxCommand(
+                    command_type="LOCAL_CHAT",
+                    thrall_id=anchor_thrall.thrall_id,
+                    payload={
+                        "thrall_name": anchor_thrall.thrall_name,
+                        "message": reply,
+                        "pos": effective_pos.model_dump(),
+                    },
+                )
+            ]
+        )
 
     def _handle_spell_event(self, event: InboxEvent, now: float) -> None:
         """Log optional execution feedback reported by Kinthrall_Songweaver."""
@@ -1154,16 +1221,21 @@ class WorldEngine:
                 if obj not in nearby_objects:
                     nearby_objects.append(obj)
 
+        sw_owner_id = (
+            anchor_thrall.owner_steam_id
+            if anchor_thrall is not None
+            else (nearby_kins[0].owner_steam_id if nearby_kins else None)
+        )
         outcome = await self.songweaver.adjudicate_song(
             caster_key=caster_key,
             caster_name=player_name,
             song_query=song_query,
             caster_style="resonance" if caster_style == "resonance" else "lute",
-            location_label=self.locations.describe_position(effective_pos),
+            location_label=self.locations.describe_position(effective_pos, owner_id=sw_owner_id),
             time_of_day=current_time_of_day(),
             nearby_allies=[k.thrall_name for k in nearby_kins],
             nearby_objects=nearby_objects,
-            known_locations=self.locations.names,
+            known_locations=self.locations.names_for(sw_owner_id),
         )
 
         await self._broadcast_spell_outcome(
@@ -1174,6 +1246,7 @@ class WorldEngine:
             caster_pos=effective_pos,
             notify_kins=nearby_kins,
             now=now,
+            owner_id=sw_owner_id,
         )
 
     async def _emit_songweaver_system_note(
@@ -1203,6 +1276,7 @@ class WorldEngine:
         caster_pos: Position,
         notify_kins: list[ThrallRecord],
         now: float,
+        owner_id: str | None = None,
     ) -> list[OutboxCommand]:
         """Emit LOCAL_CHAT narration + CAST_SPELL commands to UE5 and notify nearby Kins."""
         out_cmds: list[OutboxCommand] = [
@@ -1221,7 +1295,7 @@ class WorldEngine:
         for eff in outcome.effects:
             dest_pos_dict = {"x": 0.0, "y": 0.0, "z": 0.0}
             if eff.effect_type == "TELEPORT_PARTY" and eff.extra_param:
-                resolved_loc = self.locations.resolve(eff.extra_param)
+                resolved_loc = self.locations.resolve(eff.extra_param, owner_id=owner_id)
                 if resolved_loc is not None:
                     loc_name, loc_pos = resolved_loc
                     eff.extra_param = loc_name
@@ -1338,7 +1412,13 @@ class WorldEngine:
             thrall.nearby_objects = self._parse_inventory_items(p["nearby_objects"])
 
         if reason == "ARRIVED":
-            dest_name = thrall.target_location_name or detail or self.locations.describe_position(thrall.current_pos)
+            dest_name = (
+                thrall.target_location_name
+                or detail
+                or self.locations.describe_position(
+                    thrall.current_pos, owner_id=thrall.owner_steam_id
+                )
+            )
             thrall.target_pos = None
             thrall.target_location_name = None
             self.registry.save()
@@ -1373,15 +1453,12 @@ class WorldEngine:
                 return
             self._last_task_callback_ts[thrall.thrall_id] = now
             self.enqueue_prompt(
-                PromptJob(
-                    thrall_id=thrall.thrall_id,
-                    source="task_arrived",
-                    prompt=(
-                        f"[Autonomous Event: You arrived at {dest_name}. Check your NearbyObjects and Inv, "
-                        "and decide your next step (e.g. [GATHER: ...], [STORE: ...], [TAKE: ...], [CRAFT: ...], or relax).]"
-                    ),
-                    created_ts=now,
-                )
+                thrall.thrall_id,
+                (
+                    f"[Autonomous Event: You arrived at {dest_name}. Check your NearbyObjects and Inv, "
+                    "and decide your next step (e.g. [GATHER: ...], [STORE: ...], [TAKE: ...], [CRAFT: ...], or relax).]"
+                ),
+                source="task_arrived",
             )
             return
 
@@ -1394,19 +1471,14 @@ class WorldEngine:
             self._last_task_callback_ts[thrall.thrall_id] = now
             res_label = detail or "resources"
             self.enqueue_prompt(
-                PromptJob(
-                    thrall_id=thrall.thrall_id,
-                    source="task_gather_complete",
-                    prompt=(
-                        f"[Autonomous Event: You finished gathering {res_label} (backpack full or no more reachable nodes nearby). "
-                        "Check your Inv and Landmarks to decide what to do next (e.g. return home with [MOVE: Landmark], "
-                        "[STORE: ...], or [CRAFT: ...]).]"
-                    ),
-                    created_ts=now,
-                )
+                thrall.thrall_id,
+                (
+                    f"[Autonomous Event: You finished gathering {res_label} (backpack full or no more reachable nodes nearby). "
+                    "Check your Inv and Landmarks to decide what to do next (e.g. return home with [MOVE: Landmark], "
+                    "[STORE: ...], or [CRAFT: ...]).]"
+                ),
+                source="task_gather_complete",
             )
-        if thrall.is_online:
-            self.enqueue_prompt(thrall.thrall_id, " ".join(parts), source="combat_alert")
 
     async def _handle_client_kindroid_reply(self, event: InboxEvent) -> None:
         """Process a raw Kindroid reply returned by a CLIENT_LOCAL player's UE5 client."""
@@ -1775,6 +1847,41 @@ class WorldEngine:
             )
             mode_emitted = True
 
+        if action.mark_location:
+            ok, saved_name = self.locations.set_personal(
+                thrall.owner_steam_id,
+                action.mark_location,
+                thrall.current_pos,
+            )
+            if ok:
+                logger.info(
+                    "Kin %s saved personal landmark %r for owner=%r at %s",
+                    thrall.thrall_name,
+                    saved_name,
+                    thrall.owner_steam_id,
+                    thrall.current_pos.format_short(),
+                )
+            else:
+                logger.warning(
+                    "Kin %s failed to save landmark %r: %s",
+                    thrall.thrall_name,
+                    action.mark_location,
+                    saved_name,
+                )
+
+        if action.unmark_location:
+            removed = self.locations.remove_personal(
+                thrall.owner_steam_id,
+                action.unmark_location,
+            )
+            if removed is not None:
+                logger.info(
+                    "Kin %s removed personal landmark %r for owner=%r",
+                    thrall.thrall_name,
+                    removed,
+                    thrall.owner_steam_id,
+                )
+
         if action.move_target is not None:
             dest_pos: Position | None = None
             dest_name: str | None = None
@@ -1803,7 +1910,9 @@ class WorldEngine:
                 if rel is not None:
                     dest_name, dest_pos = rel
                 else:
-                    resolved = self.locations.resolve(action.move_target)
+                    resolved = self.locations.resolve(
+                        action.move_target, owner_id=thrall.owner_steam_id
+                    )
                     if resolved is not None:
                         dest_name, dest_pos = resolved
                     else:
@@ -2302,11 +2411,13 @@ class WorldEngine:
                         caster_name=thrall.thrall_name,
                         song_query=raw_song,
                         caster_style=caster_style,
-                        location_label=self.locations.describe_position(thrall.current_pos),
+                        location_label=self.locations.describe_position(
+                            thrall.current_pos, owner_id=thrall.owner_steam_id
+                        ),
                         time_of_day=current_time_of_day(),
                         nearby_allies=ally_names,
                         nearby_objects=thrall.nearby_objects,
-                        known_locations=self.locations.names,
+                        known_locations=self.locations.names_for(thrall.owner_steam_id),
                     )
 
                     # Optional DD visual polish: play DD 'Play Lute' pose if DD addon is active and no explicit pose
@@ -2361,6 +2472,7 @@ class WorldEngine:
                 caster_pos=thrall.current_pos,
                 notify_kins=peer_kins,
                 now=now,
+                owner_id=thrall.owner_steam_id,
             )
             emitted.extend(spell_cmds)
 
@@ -2693,7 +2805,9 @@ class WorldEngine:
             if idle_sec < self.config.heartbeat_interval_sec:
                 continue
 
-            loc_desc = self.locations.describe_position(thrall.current_pos)
+            loc_desc = self.locations.describe_position(
+                thrall.current_pos, owner_id=thrall.owner_steam_id
+            )
             nearby_pairs = self.registry.find_nearby(
                 thrall.current_pos,
                 self.config.kin_chat_radius_units,

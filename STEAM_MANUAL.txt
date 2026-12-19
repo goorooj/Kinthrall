@@ -123,20 +123,36 @@ You never need to type ugly robot commands — just [b]talk naturally in Local C
 [*]If you explicitly ask them to sit on the floor/ground/sand, they sit right on the ground instead.
 [/list]
 
-[b]Native Resource Gathering (v0.4.0+)[/b]
+[b]Native Resource Gathering (v0.4.0 – v0.4.6)[/b]
 [list]
-[*]Put a real [b]Pick[/b], [b]Hatchet[/b], or [b]Sickle[/b] in your thrall's backpack and ask them to gather [b]Wood, Stone, Iron, Coal, Brimstone, or Plant Fiber[/b] (e.g. [i]"Clara, go mine some iron"[/i]).
-[*]They equip their tool, walk to real nearby trees, rocks, ore nodes, or bushes, swing their tool with multiplayer animations, break real Conan resource nodes, collect real Conan loot into their backpack, and stop automatically when full (or when you tell them to stop/follow).
-[*]If they don't have a matching tool in their inventory, they won't cheat — give them a Pick/Hatchet/Sickle first!
+[*]Put a real [b]Pick[/b], [b]Hatchet[/b], or [b]Sickle[/b] in your thrall's backpack and ask them to gather [b]Wood, Stone, Iron, Coal, Brimstone, or Plant Fiber[/b] (English or German, e.g. [i]"Clara, go mine some iron"[/i] or [i]"sammle Pflanzenfasern"[/i]).
+[*]They prioritize the exact right tool from their inventory (Pick for stone/ore, Hatchet for wood, Sickle for bushes/fiber). For [b]Plant Fiber[/b], if they don't carry a Sickle they can still hand-pick bushes unarmed (never swinging a pickaxe at bushes).
+[*]They walk to real nearby trees, rocks, ore nodes, or bushes, swing with multiplayer animations, break real Conan resource nodes, collect real loot into their backpack, and automatically skip unreachable cliff/stuck nodes for 90 seconds before moving on to the next closest node.
+[*]When their backpack is full or nearby nodes are cleared, they automatically stop and trigger an autonomous callback so they can decide their next step (such as returning to your [b]Home[/b] landmark to store or smelt!).
+[*]You can even combine travel and gathering in one request — e.g. [i]"Go to the Iron Mine and mine iron"[/i] — they walk there and start harvesting the moment they arrive!
 [/list]
 
-[b]Real Workstation Crafting & Chest Storage (v0.4.0+)[/b]
+[b]Workstation Crafting, Container Peek & Storage (v0.4.0 – v0.4.6)[/b]
 [list]
-[*]When near a Furnace, Campfire, Stove, Blacksmith, Carpenter, Tannery, Cauldron, or Chest, your thrall can:
-  [list]
-  [*][b]Craft real recipes[/b] (e.g. [i]"Clara, smelt 10 iron bars"[/i] or [i]"cook some gruel"[/i]): they walk to the workstation, deposit matching ingredients from their backpack, ignite/start the station if fuel is present, and queue the real Conan recipe!
-  [*][b]Store or take items[/b] (e.g. [i]"put your ironstone in the furnace"[/i] or [i]"grab the iron bars from the chest"[/i]).
-  [/list]
+[*][b]Close-Range Container Peek (within 8 meters):[/b] Your thrall automatically sees up to 6 item stacks inside nearby chests, preservation boxes, and crafting benches — including multiple chests with the same name — so they can check containers themselves when looking for materials!
+[*][b]Store & Take Items ([code][STORE][/code] / [code][TAKE][/code]):[/b] Ask them to deposit or grab one or multiple items at once (e.g. [i]"put your fiber and seeds in the improved stove"[/i] or [i]"grab the iron bars from the chest"[/i]). If no quantity is specified, they move all available stacks automatically.
+[*][b]Real Workstation Crafting & Multi-Step Recipes ([code][CRAFT][/code]):[/b] Ask them to craft vanilla Conan items — including multi-step items like bows, shaped wood, twine, iron bars, or gruel. The bridge automatically feeds your Kin the exact recipe, required sub-ingredients, and station type. They walk to the workstation, deposit matching ingredients into its primary storage inventory, start the station automatically, and queue the real recipe!
+[*][b]Fuel & Modded Workstations:[/b] Fuel-powered stations (Furnaces, Campfires, Stoves) still require fuel (Wood/Coal/Oil) inside the station to run. Modded workstations with custom prefixes/names (such as [b](BD) Beyond Decor[/b] or [b]Emberlight[/b] benches) are matched automatically!
+[/list]
+
+[b]Personal In-Game Landmarks (v0.4.6 — Works for ALL Players on Dedicated Servers!)[/b]
+Every player can save up to [b]25 personal landmarks[/b] right from Local Chat — no server file access required! Your landmarks are private to your Steam account (so your [i]"Home"[/i] or [i]"Iron Mine"[/i] never clashes with other players' landmarks) and automatically appear [b]first[/b] in all of your Kins' context (ahead of global Exiled Lands locations).
+[list]
+[*][b]Instant Chat Commands (zero Kindroid API cost):[/b] Have your Kin stand with you or follow you to any spot, then type in Local Chat:
+  [code]
+  !landmark Home
+  !landmark Iron Mine
+  !landmarks
+  !dellandmark Iron Mine
+  [/code]
+  [i](Short & German aliases also work: [code]!mark[/code], [code]!pin[/code], [code]!ort[/code], [code]!wegpunkt[/code], [code]!orte[/code], [code]!delort[/code], [code]!unmark[/code].)[/i]
+[*][b]Natural Roleplay ([code][MARK: Name][/code] / [code][UNMARK: Name][/code]):[/b] Or simply tell your Kin in character — e.g. [i]"Clara, remember this spot as Iron Mine"[/i] or [i]"Merk dir diese Stelle als Eisenmine"[/i] — and she will save her current coordinates herself!
+[*][b]How to Use Saved Landmarks:[/b] Once saved, just tell your Kin [i]"Go to Iron Mine and gather iron"[/i], [i]"Head back Home and smelt your ironstone"[/i], or let Songweaver teleport your party there!
 [/list]
 
 [hr][/hr]
@@ -199,11 +215,13 @@ HTTP_BRIDGE_ENABLED=true
 HTTP_BRIDGE_HOST=127.0.0.1
 HTTP_BRIDGE_PORT=8765
 
-# Optional v0.4.0 Thrall Gameplay Toggles
+# Optional v0.4.x Thrall Gameplay Toggles
 THRALL_INVENTORY_SLOTS=20
 ALLOW_THRALL_GATHERING=true
 ALLOW_THRALL_CRAFTING=true
 ALLOW_FURNITURE_POSE_SNAP=true
+ENABLE_AUTONOMOUS_TASK_CALLBACKS=true
+TASK_CALLBACK_COOLDOWN_SEC=15.0
 
 # Optional: Songweaver AI Adjudicator (Free OpenRouter Example — zero Kindroid quota!)
 SONGWEAVER_PROVIDER=openrouter
@@ -245,7 +263,10 @@ git pull
 [*][b]Check live bridge status:[/b] Open [code]http://127.0.0.1:8765/health[/code] on the host PC to see active addons, registered Kins, and per-Kin Kindroid response times.
 [*][b]Thrall replies are slow or cut off mid-sentence:[/b] Apply the short [b]Response Directive[/b] + [b]Example Message[/b] from Section 3 and do a [b]Chat Break[/b] in the Kindroid app (Kindroid imitates the length of its own recent history).
 [*][b]Two Kins keep chatting back and forth forever:[/b] Set [code]KIN_CHAT_MAX_TURNS=1[/code] or [code]2[/code] in [code].env[/code] and keep [code]NAME_DIRECTED_CHAT=true[/code].
-[*][b]Thrall won't gather resources:[/b] Make sure they actually have a Pick, Hatchet, or Sickle in their inventory (or equipped) and that [code]ALLOW_THRALL_GATHERING=true[/code].
+[*][b]Thrall won't gather resources:[/b] Make sure they carry a Pick (Stone/Iron/Coal/Brimstone) or Hatchet (Wood) in their inventory and that [code]ALLOW_THRALL_GATHERING=true[/code]. (Plant Fiber works with a Sickle or unarmed hands.)
+[*][b]Thrall can't see what's inside a chest or bench:[/b] Container content peeking activates automatically within [b]8 meters[/b] (up to 4 containers and 6 item stacks each). Have your Kin walk closer to the chests first!
+[*][b]Fuel-powered station didn't start crafting:[/b] Make sure fuel (Wood, Coal, Oil, etc.) is inside the Furnace/Stove/Campfire — your Kin turns the station on automatically, but Conan still requires fuel to burn.
+[*][b]Personal landmarks aren't saving:[/b] Make sure at least one of your linked Kins is standing nearby (within local chat range) when you type [code]!landmark <Name>[/code]. Personal landmarks are stored per player in [code]player_landmarks.json[/code] on the server bridge (server admins can also add global landmarks in [code]locations.json[/code]).
 [*][b]Addon doesn't trigger in-game:[/b] Verify the load order (addons [b]after[/b] [code]ConanKindroidBridge[/code]) and look for [code]Registered optional addon 'devious_desires'[/code] / [code]Registered optional addon 'songweaver'[/code] in the Python bridge console after starting the server.
 [/list]
 

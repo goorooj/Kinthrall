@@ -3,6 +3,7 @@
 player_api_keys.json
 kin_registry.json
 active_addons.json
+player_landmarks.json
 
 # Python artifacts
 __pycache__/

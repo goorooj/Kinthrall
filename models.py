@@ -131,6 +131,8 @@ class ActionCommand(BaseModel):
     take: tuple[str, str, int] | None = None
     stores: list[tuple[str, str, int]] = Field(default_factory=list)
     takes: list[tuple[str, str, int]] = Field(default_factory=list)
+    mark_location: str | None = None
+    unmark_location: str | None = None
     raw_response: str = ""
 
 
