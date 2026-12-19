@@ -14,10 +14,10 @@ from typing import Any, Callable
 from config import BridgeConfig
 from crafting_catalog import (
     ConanCraftingCatalog,
+    build_station_query_spec,
     detect_gather_tool,
     infer_furniture_query_for_pose,
     normalize_resource_category,
-    normalize_station_query,
 )
 from dd_poses import STOP_KEYWORDS, DeviousDesiresCatalog
 from ipc_bridge import IPCBridge
@@ -2300,7 +2300,7 @@ class WorldEngine:
                 resolved_item = self.crafting_catalog.resolve_item_template_id(item_q)
                 if resolved_item is not None:
                     tpl_id, canon_name = resolved_item
-                    norm_station = normalize_station_query(station_q, thrall.nearby_objects)
+                    norm_station = build_station_query_spec(station_q, thrall.nearby_objects)
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="TRANSFER_ITEM",
@@ -2322,7 +2322,7 @@ class WorldEngine:
                 resolved_item = self.crafting_catalog.resolve_item_template_id(item_q)
                 if resolved_item is not None:
                     tpl_id, canon_name = resolved_item
-                    norm_station = normalize_station_query(station_q, thrall.nearby_objects)
+                    norm_station = build_station_query_spec(station_q, thrall.nearby_objects)
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="TRANSFER_ITEM",
@@ -2349,7 +2349,7 @@ class WorldEngine:
                         thrall.mode = ThrallMode.AUTONOMOUS
                     thrall.active_pose = ""
                     self._clear_partner_link(thrall)
-                    norm_craft_station = normalize_station_query(
+                    norm_craft_station = build_station_query_spec(
                         resolved_recipe.station_hint, thrall.nearby_objects
                     )
                     outbox_cmds.append(
@@ -2358,7 +2358,7 @@ class WorldEngine:
                             thrall_id=thrall.thrall_id,
                             payload={
                                 "station_query": norm_craft_station,
-                                "recipe_id": resolved_recipe.recipe_id,
+                                "recipe_id": resolved_recipe.output_item_id,
                                 "count": count,
                                 "ingredients_csv": resolved_recipe.ingredients_csv,
                                 "recipe_label": resolved_recipe.name,

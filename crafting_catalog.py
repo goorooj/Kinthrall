@@ -420,9 +420,17 @@ class ResolvedRecipe:
     name: str
     station_hint: str
     ingredient_ids: tuple[int, ...]
+    result_id: int = 0
+    ingredients: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def output_item_id(self) -> int:
+        return self.result_id if self.result_id > 0 else self.recipe_id
 
     @property
     def ingredients_csv(self) -> str:
+        if self.ingredients:
+            return ",".join(f"{iid}:{qty}" for iid, qty in self.ingredients)
         return ",".join(str(i) for i in self.ingredient_ids) if self.ingredient_ids else "NONE"
 
 
@@ -481,7 +489,7 @@ _STATION_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("ofen", ("stove", "furnace", "kiln", "oven", "hearth", "grill", "campfire")),
     ("oven", ("stove", "furnace", "kiln", "oven", "hearth", "grill", "campfire")),
     ("herd", ("stove", "hearth", "kitchen", "grill", "campfire", "furnace")),
-    ("stove", ("stove", "kitchen", "hearth", "oven", "grill", "campfire")),
+    ("stove", ("stove", "kitchen", "hearth", "oven")),
     ("furnace", ("furnace", "kiln", "smelter", "foundry", "forge")),
     ("schmelzofen", ("furnace", "kiln", "smelter", "foundry")),
     ("truhe", ("chest", "box", "cupboard", "cabinet", "vault", "crate")),
@@ -505,6 +513,62 @@ _STATION_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fermentation", ("fermentation", "barrel", "brewer", "brewery")),
     ("werkbank", ("bench", "carpenter", "armorer", "artisan", "tinker")),
 )
+
+
+def build_station_query_spec(station_query: str, nearby_objects: Iterable[str]) -> str:
+    """Return a ';'-separated station search spec for UE5 MatchesStationQuery.
+
+    If a nearby placeable already matches *station_query* (or one of its synonyms),
+    its exact clean name is placed first, followed by the full synonym group so UE5's
+    full 25m scan still finds modded stations (e.g. 'Grill') even if >10 placeables
+    caused it to be omitted from ``NearbyObjects``.
+    """
+    raw = (station_query or "").strip()
+    if not raw:
+        return "Chest;Box;Cupboard;Cabinet;Crate"
+    if raw.upper() == "ANY":
+        return "ANY"
+
+    low = raw.lower()
+    objs = [
+        re.sub(r"\s*\(\d+m[^)]*\)\s*$", "", str(o)).strip()
+        for o in nearby_objects
+        if str(o).strip()
+    ]
+
+    parts: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        t = tok.strip().replace("|", " ").replace(";", " ")
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            parts.append(t)
+
+    # 1. Exact/substring match already present in nearby_objects
+    for obj in objs:
+        if low in obj.lower():
+            _add(obj)
+            break
+
+    # 2. Match synonym group -> add nearby synonym match first, then all synonyms
+    matched_group: tuple[str, ...] | None = None
+    for alias, candidates in _STATION_SYNONYM_GROUPS:
+        if alias == low or alias in low:
+            matched_group = candidates
+            for cand in candidates:
+                for obj in objs:
+                    if cand in obj.lower():
+                        _add(obj)
+                        break
+            break
+
+    _add(raw)
+    if matched_group:
+        for cand in matched_group:
+            _add(cand.title())
+
+    return ";".join(parts[:8]) if parts else raw
 
 
 def normalize_station_query(station_query: str, nearby_objects: Iterable[str]) -> str:
@@ -634,16 +698,21 @@ class ConanCraftingCatalog:
             first_st = raw_st.split(",")[0].strip() if raw_st else ""
             st_hint = _STATION_ID_HINTS.get(first_st, "ANY")
 
-        ing_ids = tuple(
-            int(ing[0])
-            for ing in (entry.get("ingredients") or ())
-            if isinstance(ing, (list, tuple)) and ing and int(ing[0]) > 0
-        )
+        ing_pairs: list[tuple[int, int]] = []
+        for ing in (entry.get("ingredients") or ()):
+            if isinstance(ing, (list, tuple)) and ing and int(ing[0]) > 0:
+                iid = int(ing[0])
+                iqty = int(ing[1]) if len(ing) >= 2 and int(ing[1]) > 0 else 1
+                ing_pairs.append((iid, iqty))
+        ing_ids = tuple(iid for iid, _ in ing_pairs)
+        res_id = int(entry.get("result_id") or entry["id"])
         return ResolvedRecipe(
             recipe_id=int(entry["id"]),
             name=str(entry["name"]),
             station_hint=st_hint or "ANY",
             ingredient_ids=ing_ids,
+            result_id=res_id,
+            ingredients=tuple(ing_pairs),
         )
 
     def _station_label_for_entry(self, entry: dict[str, Any]) -> str:

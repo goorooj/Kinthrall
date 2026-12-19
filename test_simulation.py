@@ -1918,8 +1918,20 @@ async def test_v040_features() -> None:
             out_c = await ipc.drain_outbox()
             trf = [c for c in out_c if c.command_type == "TRANSFER_ITEM"]
             crf = [c for c in out_c if c.command_type == "CRAFT_ITEM"]
-            assert len(trf) == 1 and format_command_as_line(trf[0]) == "TRANSFER_ITEM|T_Clara|STORE|Furnace|11001|40"
-            assert len(crf) == 1 and format_command_as_line(crf[0]) == "CRAFT_ITEM|T_Clara|Furnace|11501|10|11001|Iron Bar"
+            assert len(trf) == 1 and format_command_as_line(trf[0]).startswith("TRANSFER_ITEM|T_Clara|STORE|Furnace")
+            assert format_command_as_line(trf[0]).endswith("|11001|40")
+            assert len(crf) == 1
+            crf_line = format_command_as_line(crf[0])
+            assert crf_line.startswith("CRAFT_ITEM|T_Clara|Furnace") and crf_line.endswith("|11501|10|11001:2|Iron Bar")
+
+            # Verify Gruel sends Campfire;Bonfire;Grill;... multi-keyword spec (even without Grill in nearby_objects!)
+            await engine.apply_action_command(clara, parse_action_response('[CHAT: "Cooking gruel!"] [CRAFT: Gruel, 2]'))
+            gruel_crf = [c for c in await ipc.drain_outbox() if c.command_type == "CRAFT_ITEM"]
+            assert len(gruel_crf) == 1
+            g_spec = gruel_crf[0].payload["station_query"]
+            assert "Campfire" in g_spec and "Grill" in g_spec and "Stove" not in g_spec
+            assert gruel_crf[0].payload["recipe_id"] == 13540
+            assert gruel_crf[0].payload["ingredients_csv"] == "12001:5,13015:1"
 
             # 5. Walk-to-furniture DD pose snapping (Chair -> PLAY_POSE_AT, Ground -> PLAY_POSE)
             await engine.apply_action_command(clara, parse_action_response('[CHAT: "Sitting down."] [POSE: Sit Chair Relaxed]'))
