@@ -256,7 +256,11 @@ class WorldEngine:
         )
 
         recipe_hint = (
-            self.crafting_catalog.build_recipe_hint_for_chat(job.prompt)
+            self.crafting_catalog.build_recipe_hint_for_chat(
+                job.prompt,
+                inventory=thrall.inventory,
+                nearby_objects=thrall.nearby_objects,
+            )
             if self.config.allow_thrall_crafting
             else ""
         )

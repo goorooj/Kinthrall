@@ -1948,6 +1948,32 @@ async def test_v040_features() -> None:
             assert len(take_grill2) == 1
             assert "Grill" in take_grill2[0].payload["station_query"]
             assert "Stove" not in take_grill2[0].payload["station_query"]
+            # Verify CraftableNow fridge/container recipe discovery & Fridge/Kühlschrank alias!
+            fridge_objs = [
+                "Improved Preservation Box (2m: Gruel x5; Egg x12; Spice x20; Honey x51; Seeds x10; Plant Fiber x40)",
+                "Improved Stove (1m: Wood x160)",
+                "Grill (3m: Wood x50)",
+            ]
+            sugg = engine.crafting_catalog.build_recipe_hint_for_chat(
+                "Clara, schau in den Fridge und such dir selbst ein Rezept aus, das du kochen kannst!",
+                inventory=["Leavening Agent x4"],
+                nearby_objects=fridge_objs,
+            )
+            assert "CraftableNow" in sugg, sugg
+            assert "Enhanced Gruel" in sugg, sugg
+            assert "Honeyed Eggs" in sugg, sugg
+            assert "Gruel (@ Campfire" in sugg, sugg
+            # Normal smalltalk produces zero recipe bloat
+            assert engine.crafting_catalog.build_recipe_hint_for_chat(
+                "Wie geht es dir heute?",
+                inventory=["Leavening Agent x4"],
+                nearby_objects=fridge_objs,
+            ) == ""
+            # Fridge / Kühlschrank alias resolves directly to Improved Preservation Box!
+            clara.nearby_objects = fridge_objs
+            await engine.apply_action_command(clara, parse_action_response('[CHAT: "Hole Eier!"] [TAKE: Egg, Fridge]'))
+            take_fridge = [c for c in await ipc.drain_outbox() if c.command_type == "TRANSFER_ITEM"]
+            assert len(take_fridge) == 1 and take_fridge[0].payload["station_query"] == "Improved Preservation Box"
             clara.nearby_objects = saved_objs
 
             # 5. Walk-to-furniture DD pose snapping (Chair -> PLAY_POSE_AT, Ground -> PLAY_POSE)

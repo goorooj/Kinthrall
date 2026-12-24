@@ -178,6 +178,10 @@ _WORKSTATION_OR_CHEST_KEYWORDS: tuple[str, ...] = (
     "fluid press",
     "fermentation",
     "preservation",
+    "fridge",
+    "ice box",
+    "kühlschrank",
+    "kuehlschrank",
     "compost",
     "wheel of pain",
     "thaumaturgy",
@@ -494,8 +498,11 @@ _STATION_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("schmelzofen", ("furnace", "kiln", "smelter", "foundry")),
     ("truhe", ("chest", "box", "cupboard", "cabinet", "vault", "crate")),
     ("kiste", ("chest", "box", "crate", "preservation box")),
-    ("kühlbox", ("preservation box", "preservation", "ice box")),
-    ("kuehlbox", ("preservation box", "preservation", "ice box")),
+    ("kühlbox", ("preservation box", "preservation", "fridge", "ice box")),
+    ("kuehlbox", ("preservation box", "preservation", "fridge", "ice box")),
+    ("fridge", ("fridge", "preservation box", "preservation", "ice box", "cooler")),
+    ("kühlschrank", ("fridge", "preservation box", "preservation", "ice box", "cooler")),
+    ("kuehlschrank", ("fridge", "preservation box", "preservation", "ice box", "cooler")),
     ("box", ("preservation box", "box", "chest")),
     ("blacksmith", ("blacksmith", "forge", "anvil", "smithy", "weaponsmith")),
     ("schmiede", ("blacksmith", "forge", "anvil", "smithy")),
@@ -631,9 +638,25 @@ _RECIPE_ALIASES: dict[str, str] = {
 
 _CRAFT_INTENT_RE = re.compile(
     r"\b(craft\w*|make|smelt\w*|cook\w*|bake\w*|brew\w*|forge\w*|build\w*|recipe\w*|bow|bar|bars|gruel|brick\w*|leather|wood|twine|steel|iron|"
-    r"herstell\w*|mach\w*|schmelz\w*|koch\w*|back\w*|brau\w*|schmied\w*|rezept\w*|bogen|barren|ziegel|leder|brei|holz|zwirn|schnur|brot|seide)\b",
+    r"fridge|preservation|ingredient\w*|dish\w*|meal\w*|food|menu|"
+    r"herstell\w*|mach\w*|schmelz\w*|koch\w*|back\w*|brau\w*|schmied\w*|rezept\w*|bogen|barren|ziegel|leder|brei|holz|zwirn|schnur|brot|seide|"
+    r"kühlschrank|kuehlschrank|kühlbox|kuehlbox|zutat\w*|gericht\w*|essen|speise\w*)\b",
     re.IGNORECASE,
 )
+
+_COOKING_FOCUS_RE = re.compile(
+    r"\b(cook\w*|bake\w*|dish\w*|meal\w*|food|fridge|preservation|stove|grill|campfire|gruel|bread|feast|soup|stew|roast|"
+    r"koch\w*|back\w*|gericht\w*|essen|kühlschrank|kuehlschrank|kühlbox|kuehlbox|herd|ofen|brei|brot|suppe|braten|speise\w*)\b",
+    re.IGNORECASE,
+)
+
+_OPEN_RECIPE_CHOICE_RE = re.compile(
+    r"\b(fridge|preservation|ingredient\w*|dish\w*|meal\w*|menu|choose|decide|pick|suggest|what\s+can\s+you|"
+    r"kühlschrank|kuehlschrank|kühlbox|kuehlbox|zutat\w*|gericht\w*|such\s+dir|entscheid\w*|aussuch\w*|auswähl\w*|was\s+kannst\s+du|was\s+gibt|vorhanden\w*)\b",
+    re.IGNORECASE,
+)
+
+_CONTAINER_PEEK_RE = re.compile(r"\(\d+m:\s*(.+?)\)\s*$")
 
 
 class ConanCraftingCatalog:
@@ -724,12 +747,145 @@ class ConanCraftingCatalog:
             return "Hand-craft"
         return _STATION_ID_HINTS.get(first_st, "Workstation")
 
-    def build_recipe_hint_for_chat(self, text: str) -> str:
-        """Return a compact one-line ``RecipeHint: ...`` when chat mentions crafting a known recipe.
+    def _resolve_exact_item_id(self, name: str) -> int | None:
+        raw = re.sub(r"\s+", " ", (name or "").strip().lower())
+        if not raw or raw == "empty":
+            return None
+        raw = _ITEM_ALIASES.get(raw, raw)
+        if raw in self._items:
+            return self._items[raw]
+        if raw.endswith("s") and raw[:-1] in self._items:
+            return self._items[raw[:-1]]
+        return None
 
-        Includes 1 level of craftable sub-ingredients and their stations so a Kin can see
-        multi-step chains (e.g. Dry Wood -> Insulated Wood -> Star Metal Bow) with zero
-        prompt bloat on non-crafting turns.
+    def _collect_available_items(
+        self,
+        inventory: Iterable[str],
+        nearby_objects: Iterable[str],
+    ) -> dict[int, int]:
+        """Sum exact item template quantities across inventory + <=8m container peeks."""
+        available: dict[int, int] = {}
+
+        def _add_token(tok: str) -> None:
+            t = tok.strip()
+            if not t or t.lower() == "empty":
+                return
+            qty = 1
+            m_tr = re.match(r"^(.+?)\s*[x×]\s*(\d+)$", t, re.IGNORECASE)
+            m_ld = re.match(r"^(\d+)\s*[x×]\s+(.+)$", t, re.IGNORECASE)
+            if m_tr:
+                name = m_tr.group(1).strip()
+                qty = max(1, int(m_tr.group(2)))
+            elif m_ld:
+                qty = max(1, int(m_ld.group(1)))
+                name = m_ld.group(2).strip()
+            else:
+                name = t
+            iid = self._resolve_exact_item_id(name)
+            if iid is not None:
+                available[iid] = available.get(iid, 0) + qty
+
+        for item in inventory:
+            _add_token(str(item))
+        for obj in nearby_objects:
+            m = _CONTAINER_PEEK_RE.search(str(obj))
+            if m:
+                for part in m.group(1).split(";"):
+                    _add_token(part)
+        return available
+
+    @staticmethod
+    def _station_is_nearby(st_label: str, nearby_objects: Iterable[str]) -> bool:
+        """Check whether a workstation matching *st_label* exists in *nearby_objects*."""
+        low_st = st_label.strip().lower()
+        objs_low = [
+            re.sub(r"\s*\(\d+m[^)]*\)\s*$", "", str(o)).strip().lower()
+            for o in nearby_objects
+            if str(o).strip()
+        ]
+        if not objs_low:
+            return False
+        candidates: tuple[str, ...] = (low_st,)
+        for alias, grp in _STATION_SYNONYM_GROUPS:
+            if alias == low_st:
+                candidates = grp
+                break
+        return any(cand in obj for obj in objs_low for cand in candidates)
+
+    def build_craftable_suggestions(
+        self,
+        inventory: Iterable[str],
+        nearby_objects: Iterable[str],
+        *,
+        cooking_focus: bool = False,
+        max_results: int = 6,
+    ) -> str:
+        """Return ``CraftableNow: ...`` listing real recipes craftable right now from available items."""
+        if not self._recipes:
+            return ""
+        available = self._collect_available_items(inventory, nearby_objects)
+        if not available:
+            return ""
+
+        matches: list[tuple[tuple[int, int, int, int], str]] = []
+        seen_results: set[int] = set()
+        for ent in self._recipes.values():
+            st_label = self._station_label_for_entry(ent)
+            if st_label in ("Hand-craft", "Workstation"):
+                continue
+            if cooking_focus and st_label not in ("Stove", "Campfire"):
+                continue
+            if not self._station_is_nearby(st_label, nearby_objects):
+                continue
+
+            ings = [
+                (int(i[0]), int(i[1]))
+                for i in (ent.get("ingredients") or ())
+                if isinstance(i, (list, tuple)) and len(i) >= 2 and int(i[0]) > 0 and int(i[1]) > 0
+            ]
+            if not ings:
+                continue
+            if not all(available.get(iid, 0) >= qty for iid, qty in ings):
+                continue
+
+            res_id = int(ent.get("result_id") or ent["id"])
+            if res_id in seen_results:
+                continue
+            seen_results.add(res_id)
+
+            rname = str(ent["name"])
+            if rname.startswith("XX_") or "Admin" in rname:
+                continue
+
+            ing_str = " + ".join(
+                f"{qty}x {self._item_names_by_id.get(iid, f'Item#{iid}')}"
+                for iid, qty in ings[:4]
+            )
+            label = f"{rname} (@ {st_label}: {ing_str})"
+            # Prefer Stove dishes over basic Campfire items when cooking, and multi-ingredient recipes first
+            stove_bonus = 1 if (cooking_focus and st_label == "Stove") else 0
+            score = (stove_bonus, len(ings), sum(q for _, q in ings), -len(rname))
+            matches.append((score, label))
+
+        if not matches:
+            return ""
+        matches.sort(key=lambda pair: pair[0], reverse=True)
+        chosen = [lbl for _, lbl in matches[:max_results]]
+        return f"CraftableNow (using Inv + nearby containers): {', '.join(chosen)}"
+
+    def build_recipe_hint_for_chat(
+        self,
+        text: str,
+        *,
+        inventory: Iterable[str] = (),
+        nearby_objects: Iterable[str] = (),
+    ) -> str:
+        """Return compact ``RecipeHint:`` and/or ``CraftableNow:`` lines for crafting/cooking chat.
+
+        - If chat names a specific recipe, returns ``RecipeHint: ...`` with 1 level of sub-ingredients.
+        - If chat asks to cook/craft from available items/fridge (or names no specific recipe),
+          scans ``inventory`` + ``<=8m`` container peeks in ``nearby_objects`` against all 2,800
+          recipes and returns ``CraftableNow: ...`` so the Kin can pick a real recipe herself.
         """
         if not text or not self._recipes or not _CRAFT_INTENT_RE.search(text):
             return ""
@@ -738,7 +894,9 @@ class ConanCraftingCatalog:
         if not low:
             return ""
 
-        # Check German aliases + English recipe names (word-boundary match; longest phrase wins!)
+        lines: list[str] = []
+
+        # 1. Specific recipe lookup (German aliases + English recipe names; longest match wins)
         candidates: list[tuple[int, dict[str, Any]]] = []
         for alias, en_key in _RECIPE_ALIASES.items():
             if len(alias) >= 3 and re.search(rf"\b{re.escape(alias)}\b", low):
@@ -746,45 +904,60 @@ class ConanCraftingCatalog:
                 if ent:
                     candidates.append((len(alias) + 10, ent))
 
-        # Common English recipes & multi-word recipe names present in text
         for rkey, ent in self._recipes.items():
             if len(rkey) < 4:
                 continue
             if rkey in low and re.search(rf"\b{re.escape(rkey)}s?\b", low):
                 candidates.append((len(rkey), ent))
 
-        if not candidates:
-            return ""
-        candidates.sort(key=lambda pair: pair[0], reverse=True)
-        entry = candidates[0][1]
-
-        st_label = self._station_label_for_entry(entry)
-        ing_parts: list[str] = []
-        for ing in (entry.get("ingredients") or ())[:5]:
-            if not isinstance(ing, (list, tuple)) or len(ing) < 2:
-                continue
-            iid, qty = int(ing[0]), int(ing[1])
-            if iid <= 0 or qty <= 0:
-                continue
-            iname = self._item_names_by_id.get(iid, f"Item#{iid}")
-            sub_ent = self._recipes.get(iname.lower())
-            if sub_ent and sub_ent.get("ingredients"):
-                sub_st = self._station_label_for_entry(sub_ent)
-                sub_ings = [
-                    f"{int(si[1])}x {self._item_names_by_id.get(int(si[0]), str(si[0]))}"
-                    for si in (sub_ent.get("ingredients") or ())[:3]
-                    if isinstance(si, (list, tuple)) and len(si) >= 2 and int(si[0]) > 0
-                ]
-                if sub_ings:
-                    ing_parts.append(f"{qty}x {iname} (@ {sub_st}: {' + '.join(sub_ings)})")
+        if candidates:
+            candidates.sort(key=lambda pair: pair[0], reverse=True)
+            entry = candidates[0][1]
+            st_label = self._station_label_for_entry(entry)
+            ing_parts: list[str] = []
+            for ing in (entry.get("ingredients") or ())[:5]:
+                if not isinstance(ing, (list, tuple)) or len(ing) < 2:
+                    continue
+                iid, qty = int(ing[0]), int(ing[1])
+                if iid <= 0 or qty <= 0:
+                    continue
+                iname = self._item_names_by_id.get(iid, f"Item#{iid}")
+                sub_ent = self._recipes.get(iname.lower())
+                if sub_ent and sub_ent.get("ingredients"):
+                    sub_st = self._station_label_for_entry(sub_ent)
+                    sub_ings = [
+                        f"{int(si[1])}x {self._item_names_by_id.get(int(si[0]), str(si[0]))}"
+                        for si in (sub_ent.get("ingredients") or ())[:3]
+                        if isinstance(si, (list, tuple)) and len(si) >= 2 and int(si[0]) > 0
+                    ]
+                    if sub_ings:
+                        ing_parts.append(f"{qty}x {iname} (@ {sub_st}: {' + '.join(sub_ings)})")
+                    else:
+                        ing_parts.append(f"{qty}x {iname} (@ {sub_st})")
                 else:
-                    ing_parts.append(f"{qty}x {iname} (@ {sub_st})")
-            else:
-                ing_parts.append(f"{qty}x {iname}")
+                    ing_parts.append(f"{qty}x {iname}")
+            if ing_parts:
+                lines.append(f"RecipeHint: {entry['name']} @ {st_label} needs: {', '.join(ing_parts)}")
 
-        if not ing_parts:
-            return ""
-        return f"RecipeHint: {entry['name']} @ {st_label} needs: {', '.join(ing_parts)}"
+        # 2. Open-ended "what can I cook/craft from what's in the fridge/containers?" suggestions
+        if (not lines or _OPEN_RECIPE_CHOICE_RE.search(text)) and (inventory or nearby_objects):
+            cooking_focus = bool(_COOKING_FOCUS_RE.search(text))
+            sugg = self.build_craftable_suggestions(
+                inventory,
+                nearby_objects,
+                cooking_focus=cooking_focus,
+            )
+            if not sugg and cooking_focus:
+                # Fallback to all nearby stations if no cooking recipes matched
+                sugg = self.build_craftable_suggestions(
+                    inventory,
+                    nearby_objects,
+                    cooking_focus=False,
+                )
+            if sugg:
+                lines.append(sugg)
+
+        return "\n".join(lines)
 
     def resolve_item_template_id(self, query: str) -> tuple[int, str] | None:
         """Resolve a Conan item name (English or German alias) into ``(template_id, canonical_name)``."""
