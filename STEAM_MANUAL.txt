@@ -196,8 +196,21 @@ Once a thrall carries either item, they automatically unlock [code][SING: "Song 
 
 [h1]7. Host & Single-Player Setup Guide[/h1]
 
-[i]Only needed on the Dedicated Server machine (or your own PC for Single-Player / Co-op).[/i]
+[i]Only needed on the Dedicated Server machine (or your own PC for Single-Player / Co-op). Players connecting to a server do NOT need to install this.[/i]
 
+[b]Option A — Easy Windows Installer (Recommended — No Python, No Git, No Terminal!)[/b]
+[list]
+[*]Download [b]Kinthrall_Setup.exe[/b] from the latest [url=https://github.com/goorooj/Kinthrall/releases]GitHub Release[/url] and run it. [i](If Windows SmartScreen pops up because the indie installer is unsigned, click [b]More info → Run anyway[/b].)[/i]
+[*]Launch [b]Kinthrall Bridge[/b] from your Desktop or Start Menu:
+  [list]
+  [*][b]Step 1:[/b] Paste your Kindroid API Key ([code]kn_...[/code]) if you want 24/7 server-hosted Kins (optional if players use private client-local keys in-game) and click [b]Save Settings[/b].
+  [*][b]Step 2:[/b] Select your auto-detected Conan Exiles or Dedicated Server folder (or click [b]Browse Folder...[/b]) and click [b]Patch ModHttp.ini (1-Click)[/b].
+  [*][b]Step 3:[/b] Click [b]▶ Start Bridge[/b], wait for [i]Running — Listening on http://127.0.0.1:8765[/i], then start Conan Exiles!
+  [/list]
+[*][i]Your settings, keys, Kins, and landmarks are stored safely in [code]%APPDATA%\Kinthrall[/code], so installing a newer [code]Kinthrall_Setup.exe[/code] never wipes your data. Server admins can also run [code]Kinthrall.exe --headless[/code] from scripts or Task Scheduler.[/i]
+[/list]
+
+[b]Option B — Manual Python / Git Setup (Advanced / PowerShell)[/b]
 [b]Step 1: Install Python 3.11+ & the Kinthrall Bridge[/b]
 Open PowerShell on the server/host PC and run:
 [code]

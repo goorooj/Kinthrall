@@ -15,9 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from paths import get_bundled_file
+
 logger = logging.getLogger("conan_kindroid_bridge.crafting_catalog")
 
-_DEFAULT_CATALOG_PATH = Path(__file__).resolve().parent / "conan_recipes.json"
+_DEFAULT_CATALOG_PATH = get_bundled_file("conan_recipes.json")
 
 
 # ---------------------------------------------------------------------------

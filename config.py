@@ -11,6 +11,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from paths import get_bundled_file, get_data_dir
+
 SERVICE_NAME = "conan_kindroid_bridge"
 
 
@@ -75,19 +77,34 @@ class BridgeConfig:
     songweaver_allow_teleport: bool = True
 
     @classmethod
-    def from_env(cls, env_file: Path | str | None = None) -> BridgeConfig:
+    def from_env(
+        cls,
+        env_file: Path | str | None = None,
+        *,
+        override_env: bool = False,
+    ) -> BridgeConfig:
         """Load configuration from ``.env`` (if present) and process environment."""
+        data_dir = get_data_dir()
         if env_file is not None:
-            load_dotenv(dotenv_path=env_file, override=False)
+            load_dotenv(dotenv_path=env_file, override=override_env)
         else:
-            load_dotenv(override=False)
-
-        base_dir = Path(__file__).resolve().parent
+            default_env = data_dir / ".env"
+            if default_env.exists():
+                load_dotenv(dotenv_path=default_env, override=override_env)
+            else:
+                load_dotenv(override=override_env)
 
         def _resolve_path(env_var: str, default_rel: str) -> Path:
             raw = os.getenv(env_var, default_rel).strip()
             p = Path(raw)
-            return p if p.is_absolute() else (base_dir / p).resolve()
+            return p if p.is_absolute() else (data_dir / p).resolve()
+
+        raw_locs = os.getenv("LOCATIONS_PATH", "").strip()
+        if raw_locs:
+            p_loc = Path(raw_locs)
+            locations_path = p_loc if p_loc.is_absolute() else (data_dir / p_loc).resolve()
+        else:
+            locations_path = get_bundled_file("locations.json")
 
         return cls(
             kindroid_api_key=os.getenv("KINDROID_API_KEY", "").strip(),
@@ -97,7 +114,7 @@ class BridgeConfig:
             ipc_dir=_resolve_path("IPC_DIR", "./ipc"),
             registry_path=_resolve_path("REGISTRY_PATH", "./kin_registry.json"),
             key_vault_path=_resolve_path("KEY_VAULT_PATH", "./player_api_keys.json"),
-            locations_path=_resolve_path("LOCATIONS_PATH", "./locations.json"),
+            locations_path=locations_path,
             player_landmarks_path=_resolve_path(
                 "PLAYER_LANDMARKS_PATH", "./player_landmarks.json"
             ),
@@ -183,8 +200,13 @@ class BridgeConfig:
         )
 
 
-def configure_logging(log_dir: Path, log_level: str = "INFO") -> logging.Logger:
-    """Configure root logging with a rotating file handler and console output."""
+def configure_logging(
+    log_dir: Path,
+    log_level: str = "INFO",
+    *,
+    extra_handlers: list[logging.Handler] | None = None,
+) -> logging.Logger:
+    """Configure root logging with a rotating file handler and optional console output."""
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"{SERVICE_NAME}.log"
 
@@ -205,9 +227,11 @@ def configure_logging(log_dir: Path, log_level: str = "INFO") -> logging.Logger:
         except Exception:
             pass
 
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(level)
-    console_handler.setFormatter(formatter)
+    if sys.stdout is not None:
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setLevel(level)
+        console_handler.setFormatter(formatter)
+        root_logger.addHandler(console_handler)
 
     file_handler = RotatingFileHandler(
         filename=log_file,
@@ -217,9 +241,13 @@ def configure_logging(log_dir: Path, log_level: str = "INFO") -> logging.Logger:
     )
     file_handler.setLevel(level)
     file_handler.setFormatter(formatter)
-
-    root_logger.addHandler(console_handler)
     root_logger.addHandler(file_handler)
+
+    for handler in extra_handlers or ():
+        if handler.formatter is None:
+            handler.setFormatter(formatter)
+        handler.setLevel(level)
+        root_logger.addHandler(handler)
 
     # Reduce third-party library noise
     logging.getLogger("httpx").setLevel(logging.WARNING)

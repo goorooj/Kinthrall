@@ -26,7 +26,20 @@
 
 ---
 
-## Quick Start (Dedicated Server)
+## Quick Start (Windows Installer — Recommended!)
+
+**No Python, no Git, no PowerShell, and no manual `ModHttp.ini` editing needed:**
+
+1. Download **`Kinthrall_Setup.exe`** from the latest [**GitHub Release**](https://github.com/goorooj/Kinthrall/releases) and run the installer. *(If Windows SmartScreen warns about an unsigned app, click **More info → Run anyway**.)*
+2. Open **Kinthrall Bridge** from the Desktop or Start Menu:
+   - *(Optional)* Enter your fallback Kindroid API Key (`kn_...`) and click **Save Settings**.
+   - Pick your auto-detected Conan Exiles or Dedicated Server folder and click **Patch ModHttp.ini (1-Click)**.
+   - Click **▶ Start Bridge**, then launch Conan Exiles Enhanced!
+3. All user settings, keys, Kins, and landmarks live in `%APPDATA%\Kinthrall`, so upgrading `Kinthrall_Setup.exe` preserves all your data. *(Dedicated server admins can also run `Kinthrall.exe --headless` from Task Scheduler or server scripts.)*
+
+---
+
+## Manual Setup (Python 3.11+ / Dedicated Server)
 
 ### 1. Install the Python Bridge on the Server Machine
 

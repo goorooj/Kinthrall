@@ -10,9 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from paths import get_bundled_file
+
 logger = logging.getLogger("conan_kindroid_bridge.dd_poses")
 
-DEFAULT_CATALOG_PATH = Path(__file__).resolve().parent / "dd_poses_catalog.json"
+DEFAULT_CATALOG_PATH = get_bundled_file("dd_poses_catalog.json")
 
 STOP_KEYWORDS = {"STOP", "NONE", "CLEAR", "CANCEL", "RESET", "OFF", "STAND", "STAND UP"}
 

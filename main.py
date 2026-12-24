@@ -6,7 +6,7 @@ import asyncio
 import logging
 import signal
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from config import SERVICE_NAME, BridgeConfig, configure_logging
 from http_bridge import LocalHTTPBridge
@@ -17,7 +17,12 @@ from registry import KinRegistry, LocationDirectory
 from world_engine import WorldEngine
 
 
-async def run_service(config: BridgeConfig) -> None:
+async def run_service(
+    config: BridgeConfig,
+    *,
+    external_stop_event: asyncio.Event | None = None,
+    on_ready: Callable[[WorldEngine], None] | None = None,
+) -> None:
     """Initialize all components and run all async loops concurrently until stopped."""
     logger = logging.getLogger(SERVICE_NAME)
     logger.info(
@@ -58,7 +63,7 @@ async def run_service(config: BridgeConfig) -> None:
     )
 
     loop = asyncio.get_running_loop()
-    shutdown_event = asyncio.Event()
+    shutdown_event = external_stop_event or asyncio.Event()
 
     def _trigger_shutdown(sig_name: str) -> None:
         if not shutdown_event.is_set():
@@ -91,6 +96,12 @@ async def run_service(config: BridgeConfig) -> None:
             port=config.http_bridge_port,
         )
         await http_bridge.start()
+
+    if on_ready is not None:
+        try:
+            on_ready(engine)
+        except Exception:
+            logger.exception("on_ready callback raised an exception")
 
     tasks: list[asyncio.Task[Any]] = [
         asyncio.create_task(engine.ipc_inbox_loop(), name="ipc_inbox_loop"),

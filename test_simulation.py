@@ -2174,8 +2174,62 @@ async def test_personal_landmarks_and_task_callbacks() -> None:
             await kindroid.aclose()
 
 
+def test_modhttp_and_env_helpers() -> None:
+    """Verify ModHttp.ini auto-patcher, folder resolver, and .env updater."""
+    from modhttp_helper import (
+        is_modhttp_configured,
+        patch_modhttp_ini,
+        read_env_values,
+        resolve_modhttp_path_from_folder,
+        write_env_values,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="kinthrall_installer_") as tmp:
+        tmp_dir = Path(tmp)
+
+        # 1. Creating ModHttp.ini from scratch + idempotent second call
+        ini_new = tmp_dir / "ConanSandbox" / "Saved" / "Config" / "Windows" / "ModHttp.ini"
+        assert not is_modhttp_configured(ini_new)
+        changed, _ = patch_modhttp_ini(ini_new)
+        assert changed and is_modhttp_configured(ini_new)
+        changed2, _ = patch_modhttp_ini(ini_new)
+        assert not changed2
+
+        # 2. Appending cleanly to an existing ModHttp.ini owned by another mod
+        ini_other = tmp_dir / "OtherModHttp.ini"
+        ini_other.write_text('[SomeOtherMod]\nAllowedOrigin="https://example.com"\n', encoding="utf-8")
+        changed3, _ = patch_modhttp_ini(ini_other, host="127.0.0.1", port=8765)
+        assert changed3 and is_modhttp_configured(ini_other)
+        content = ini_other.read_text(encoding="utf-8")
+        assert "[SomeOtherMod]" in content and 'AllowedOrigin="http://127.0.0.1:8765"' in content
+
+        # 3. Folder inference for Single-Player vs Dedicated Server
+        sp_root = tmp_dir / "Conan Exiles"
+        (sp_root / "ConanSandbox" / "Saved" / "Config" / "Windows").mkdir(parents=True)
+        t_sp = resolve_modhttp_path_from_folder(sp_root)
+        assert t_sp is not None and t_sp.ini_path.parent.name == "Windows"
+
+        srv_root = tmp_dir / "ConanServer"
+        (srv_root / "ConanSandbox" / "Saved" / "Config" / "WindowsServer").mkdir(parents=True)
+        t_srv = resolve_modhttp_path_from_folder(srv_root)
+        assert t_srv is not None and t_srv.ini_path.parent.name == "WindowsServer"
+
+        # 4. Safe .env read/write preserving custom keys & comments
+        env_p = tmp_dir / ".env"
+        env_p.write_text("# Comment line\nKINDROID_API_KEY=kn_old\nCUSTOM_FLAG=keep_me\n", encoding="utf-8")
+        write_env_values({"KINDROID_API_KEY": "kn_new", "THRALL_INVENTORY_SLOTS": "25"}, env_p)
+        vals = read_env_values(env_p)
+        assert vals["KINDROID_API_KEY"] == "kn_new"
+        assert vals["THRALL_INVENTORY_SLOTS"] == "25"
+        assert vals["CUSTOM_FLAG"] == "keep_me"
+        assert "# Comment line" in env_p.read_text(encoding="utf-8")
+
+    logger.info("PASS: ModHttp.ini auto-patcher & .env helpers verified.")
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
+    test_modhttp_and_env_helpers()
     await test_kindroid_http_client_retries_and_cooldown()
     await test_full_world_simulation()
     await test_localhost_http_bridge()

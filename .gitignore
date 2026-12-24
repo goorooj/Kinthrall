@@ -18,6 +18,9 @@ logs/
 *.tmp
 
 # Local packaging & scratch artifacts
+build/
+dist/
+packaging/output/
 deploy_server/
 Kinthrall_Server_Bundle.zip
 Geminiprompt.txt
