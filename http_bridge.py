@@ -76,6 +76,16 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
     if ctype == "EQUIP_WEAPON":
         return "|".join(["EQUIP_WEAPON", tid, _clean_field(p.get("weapon", ""))])
 
+    if ctype == "WARDROBE":
+        return "|".join(
+            [
+                "WARDROBE",
+                tid,
+                _clean_field(p.get("action", "UNEQUIP")) or "UNEQUIP",
+                _clean_field(p.get("target", "ALL")) or "ALL",
+            ]
+        )
+
     if ctype == "SET_TARGET":
         return "|".join(["SET_TARGET", tid, _clean_field(p.get("target", "Hostile"))])
 

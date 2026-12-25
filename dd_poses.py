@@ -904,10 +904,10 @@ def build_dd_prompt_section(context_hint: str = "", *, include_hints: bool = Tru
     """Concise prompt block (~750-980 chars) injected ONLY when the Devious Desires addon is active."""
     ctx_line = suggest_poses_for_context(context_hint) if include_hints else ""
     return (
-        "  [POSE: PoseName] (Devious Desires solo pose — exact name or description, e.g. Belly Dance, Sit On Ground - Crossed Legs, Sit On Chair - Throne (Female), Lie On Ground - Seductive, Sleep - Left Side (Female), Idle - Cross Arms (Female), Lean - On Wall, Kneel, Pose - Table, Pose - Ready To Please, Bound - Frogtie, Play Lute, Masturbate (Female), or Stop)\n"
-        "  [ARMS: ArmPose] (layer arms: Converse - Arm On Hips (Both), Converse - Cover Face, Religion - Arms Pray, Surrender - Arms Up, Object - Read Book, Object - Hold Tankard, Cover Up (Top Only), Restraint - Behind Back, or Stop)\n"
-        "  [FACE: Expression] (layer face: Happy, Smile, Smirk, Wink, Blush, Pleading, Lustful, Bite Lip, Ahegao, Angry, Pout, Scared, Tired, Closed Eyes, or Stop)\n"
-        "  [PARTNER_POSE: SceneName | PartnerName] (2-actor scene with nearby player/companion, e.g. Hug, Romantic Kiss, Cuddle 1, Sitting - Lie Head On Lap, Sit On Lap, Spooning (Left), Carry - Bridal, Massage - Back, Held And Spanked, Scold & Kneel, Kiss Feet, Cowgirl - Standard, Missionary - Standard, Doggy - Standard, Blowjob - Kneeling, Fingering, Lesbian - Scissoring; add | swap to trade roles; [POSE: Stop] to end)\n"
+        "  [POSE: PoseName] (DD solo pose — e.g. Belly Dance, Sit On Ground - Crossed Legs, Sit On Chair - Throne (Female), Lie On Ground - Seductive, Sleep - Left Side (Female), Idle - Cross Arms (Female), Lean - On Wall, Kneel, Pose - Table, Bound - Frogtie, Play Lute, Masturbate (Female), or Stop)\n"
+        "  [ARMS: ArmPose] (e.g. Converse - Arm On Hips (Both), Converse - Cover Face, Religion - Arms Pray, Surrender - Arms Up, Object - Read Book, Object - Hold Tankard, Cover Up (Top Only), Restraint - Behind Back, or Stop)\n"
+        "  [FACE: Expression] (Happy, Smile, Smirk, Wink, Blush, Pleading, Lustful, Bite Lip, Ahegao, Angry, Pout, Scared, Tired, Closed Eyes, or Stop)\n"
+        "  [PARTNER_POSE: SceneName | PartnerName] (2-actor: Hug, Romantic Kiss, Cuddle 1, Sitting - Lie Head On Lap, Sit On Lap, Spooning (Left), Carry - Bridal, Massage - Back, Held And Spanked, Scold & Kneel, Kiss Feet, Cowgirl - Standard, Missionary - Standard, Doggy - Standard, Blowjob - Kneeling, Fingering, Lesbian - Scissoring; add | swap; [POSE: Stop] ends)\n"
         "  [EQUIP_ON: ItemName | PartnerName] (equip a wearable/collar/restraint from Inventory onto a nearby player, companion, or Self)\n"
         f"{ctx_line}"
     )

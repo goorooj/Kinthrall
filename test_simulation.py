@@ -1160,6 +1160,41 @@ async def test_devious_desires_addon() -> None:
             # Context-aware prompt suggestions should have triggered on "collar"
             assert any("Submission/BDSM poses:" in p for p in sent_prompts)
 
+            # 7b. [UNDRESS] / [UNEQUIP: ...] / [DRESS] core WARDROBE commands (work with or without DD addon!)
+            await ipc.drain_outbox()
+            wardrobe_lines = []
+            for raw_reply in (
+                '[CHAT: "As you wish, taking off my armor."] [UNDRESS]',
+                '[CHAT: "Slipping off my boots too."] [UNEQUIP: Boots]',
+                '[CHAT: "Putting my clothes back on."] [DRESS]',
+            ):
+                act = parse_action_response(raw_reply)
+                cmds = await engine.apply_action_command(nadia, act)
+                for c in cmds:
+                    if c.command_type == "WARDROBE":
+                        wardrobe_lines.append(format_command_as_line(c))
+            assert wardrobe_lines == [
+                "WARDROBE|Thrall_DD_1|UNEQUIP|ALL",
+                "WARDROBE|Thrall_DD_1|UNEQUIP|FEET",
+                "WARDROBE|Thrall_DD_1|DRESS|ALL",
+            ], f"Unexpected wardrobe commands: {wardrobe_lines}"
+
+            # Also verify German / specific item / partner unequip parsing & failure feedback
+            p_de = parse_action_response('[CHAT: "Ziehe mein Oberteil aus."] [UNEQUIP: Oberteil]')
+            assert p_de.unequip_item == "Oberteil"
+            assert p_de.chat_text == "Ziehe mein Oberteil aus."
+            assert engine._parse_unequip_arg("Oberteil", "Nadia") == ("CHEST", "SELF")
+            assert engine._parse_unequip_arg("Metal Collar | Lydia", "Nadia") == ("Metal Collar", "Lydia")
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="POSE_EVENT",
+                    thrall_id="Thrall_DD_1",
+                    payload={"status": "UNEQUIP_FAILED", "label": "ALL", "partner_name": "SELF"},
+                )
+            )
+            await engine.drain_prompts(max_cycles=2)
+            assert any("tried to remove 'ALL' from yourself" in p for p in sent_prompts)
+
             # 8. Accurate official DD names & natural-language description matching
             cat = engine.dd_catalog
             assert cat.resolve_solo_pose("pray").name == "Religion - Praying On Knees"

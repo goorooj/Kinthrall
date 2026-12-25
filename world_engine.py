@@ -1716,6 +1716,144 @@ class WorldEngine:
                     "or the equipment slot is already occupied/blocked).",
                     source="pose_feedback",
                 )
+        elif status == "UNEQUIP_OK":
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info(
+                "Unequip succeeded: %s removed %r from %r",
+                thrall.thrall_name,
+                label,
+                partner_name or "SELF",
+            )
+        elif status == "UNEQUIP_FAILED":
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info(
+                "Unequip failed: %s could not remove %r from %r",
+                thrall.thrall_name,
+                label,
+                partner_name or "SELF",
+            )
+            if thrall.is_online:
+                target_desc = (
+                    "yourself"
+                    if not partner_name or partner_name.upper() == "SELF"
+                    else partner_name
+                )
+                self.enqueue_prompt(
+                    thrall.thrall_id,
+                    f"[World Event]: You tried to remove '{label or 'your clothing/armor'}' from {target_desc}, "
+                    "but it failed (nothing matching is equipped, the backpack is full, or the item is locked).",
+                    source="pose_feedback",
+                )
+
+    _UNEQUIP_SLOT_ALIASES: dict[str, str] = {
+        "all": "ALL",
+        "everything": "ALL",
+        "armor": "ALL",
+        "armour": "ALL",
+        "clothes": "ALL",
+        "clothing": "ALL",
+        "outfit": "ALL",
+        "naked": "ALL",
+        "nude": "ALL",
+        "undress": "ALL",
+        "strip": "ALL",
+        "alles": "ALL",
+        "kleidung": "ALL",
+        "ruestung": "ALL",
+        "rüstung": "ALL",
+        "ausziehen": "ALL",
+        "head": "HEAD",
+        "helm": "HEAD",
+        "helmet": "HEAD",
+        "hat": "HEAD",
+        "hood": "HEAD",
+        "crown": "HEAD",
+        "mask": "HEAD",
+        "kopf": "HEAD",
+        "chest": "CHEST",
+        "torso": "CHEST",
+        "shirt": "CHEST",
+        "top": "CHEST",
+        "tunic": "CHEST",
+        "bra": "CHEST",
+        "blouse": "CHEST",
+        "dress": "CHEST",
+        "body": "CHEST",
+        "brust": "CHEST",
+        "oberteil": "CHEST",
+        "hemd": "CHEST",
+        "kleid": "CHEST",
+        "hands": "HANDS",
+        "hand": "HANDS",
+        "gloves": "HANDS",
+        "gauntlets": "HANDS",
+        "bracers": "HANDS",
+        "wraps": "HANDS",
+        "sleeves": "HANDS",
+        "haende": "HANDS",
+        "hände": "HANDS",
+        "handschuhe": "HANDS",
+        "legs": "LEGS",
+        "leg": "LEGS",
+        "pants": "LEGS",
+        "trousers": "LEGS",
+        "skirt": "LEGS",
+        "leggings": "LEGS",
+        "shorts": "LEGS",
+        "bottom": "LEGS",
+        "bottoms": "LEGS",
+        "beine": "LEGS",
+        "hose": "LEGS",
+        "rock": "LEGS",
+        "feet": "FEET",
+        "foot": "FEET",
+        "boots": "FEET",
+        "shoes": "FEET",
+        "sandals": "FEET",
+        "greaves": "FEET",
+        "fuesse": "FEET",
+        "füße": "FEET",
+        "stiefel": "FEET",
+        "schuhe": "FEET",
+        "weapon": "WEAPON",
+        "mainhand": "WEAPON",
+        "main hand": "WEAPON",
+        "waffe": "WEAPON",
+        "offhand": "OFFHAND",
+        "off hand": "OFFHAND",
+        "shield": "OFFHAND",
+        "torch": "OFFHAND",
+        "schild": "OFFHAND",
+        "fackel": "OFFHAND",
+    }
+
+    @classmethod
+    def _parse_unequip_arg(cls, raw_arg: str, self_name: str = "") -> tuple[str, str]:
+        """Parse ``SlotOrItem [| TargetName]`` into ``(normalized_query, target_name)``.
+
+        Defaults ``target_name`` to ``"SELF"`` so ``[UNDRESS]`` / ``[UNEQUIP: Chest]``
+        always removes the Kin's own equipped clothing/armor unless a partner is named.
+        """
+        text = raw_arg.strip()
+        if not text:
+            return "ALL", "SELF"
+        parts = [p.strip() for p in text.split("|") if p.strip()]
+        if len(parts) == 1 and " from " in text.lower():
+            idx = text.lower().rfind(" from ")
+            parts = [text[:idx].strip(), text[idx + 6 :].strip()]
+        elif len(parts) == 1 and "," in text:
+            parts = [p.strip() for p in text.split(",") if p.strip()]
+
+        raw_item = parts[0] if parts else "ALL"
+        norm_key = re.sub(r"^(?:my|her|his|all\s+my|all\s+of\s+my|the)\s+", "", raw_item.strip(), flags=re.IGNORECASE).strip()
+        item_query = cls._UNEQUIP_SLOT_ALIASES.get(norm_key.lower(), norm_key or "ALL")
+
+        target_name = parts[1] if len(parts) >= 2 else "SELF"
+        if target_name.strip().lower() in ("self", "me", "myself", self_name.strip().lower()):
+            target_name = "SELF"
+        return item_query, target_name
 
     @staticmethod
     def _parse_equip_on_arg(raw_arg: str, default_partner: str) -> tuple[str, str]:
@@ -1784,6 +1922,8 @@ class WorldEngine:
                 action.face_expression,
                 action.partner_pose,
                 action.equip_on_partner,
+                action.unequip_item,
+                action.dress_item,
                 action.sing,
                 action.gather,
                 action.craft,
@@ -1792,7 +1932,7 @@ class WorldEngine:
             )
         ):
             logger.info(
-                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r sing=%r gather=%r craft=%r store=%r take=%r",
+                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r unequip=%r dress=%r sing=%r gather=%r craft=%r store=%r take=%r",
                 thrall.thrall_name,
                 thrall.thrall_id,
                 action.mode.value if action.mode else None,
@@ -1806,6 +1946,8 @@ class WorldEngine:
                 action.face_expression,
                 action.partner_pose,
                 action.equip_on_partner,
+                action.unequip_item,
+                action.dress_item,
                 action.sing,
                 action.gather,
                 action.craft,
@@ -1823,6 +1965,47 @@ class WorldEngine:
                     command_type="EQUIP_WEAPON",
                     thrall_id=thrall.thrall_id,
                     payload={"weapon": action.equip_item},
+                )
+            )
+
+        # Core wardrobe commands ([UNDRESS] / [UNEQUIP: ...] / [DRESS]) — work with or without DD addon!
+        if action.unequip_item:
+            unequip_q, target_unequip = self._parse_unequip_arg(
+                action.unequip_item,
+                thrall.thrall_name,
+            )
+            if unequip_q:
+                if target_unequip == "SELF":
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="WARDROBE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"action": "UNEQUIP", "target": unequip_q},
+                        )
+                    )
+                elif self.dd_addon_active:
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="PLAY_POSE",
+                            thrall_id=thrall.thrall_id,
+                            payload={
+                                "layer": "UNEQUIP",
+                                "montage": unequip_q,
+                                "label": target_unequip,
+                            },
+                        )
+                    )
+
+        if action.dress_item:
+            dress_q, _ = self._parse_unequip_arg(
+                action.dress_item,
+                thrall.thrall_name,
+            )
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="WARDROBE",
+                    thrall_id=thrall.thrall_id,
+                    payload={"action": "DRESS", "target": dress_q or "ALL"},
                 )
             )
 

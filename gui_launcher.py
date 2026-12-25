@@ -36,7 +36,7 @@ from modhttp_helper import (
 )
 from paths import get_bundle_dir, get_data_dir
 
-APP_VERSION = "0.4.8"
+APP_VERSION = "0.4.9"
 
 
 class _TkQueueLogHandler(logging.Handler):

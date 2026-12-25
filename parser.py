@@ -37,6 +37,12 @@ _TAG_BLOCK_RE = re.compile(
     re.VERBOSE | re.DOTALL,
 )
 
+# Bare zero-argument wardrobe tags such as [UNDRESS], [STRIP], [DRESS]
+_BARE_WARDROBE_TAG_RE = re.compile(
+    r"\[\s*(?P<tag>UNDRESS|STRIP|UNEQUIP|DRESS|REDRESS|GET_DRESSED)\s*\]",
+    re.IGNORECASE,
+)
+
 # Matches 3D coordinates such as:
 #   "1200, -3400, 150"
 #   "X=1200.5, Y=-3400.2, Z=150"
@@ -345,7 +351,7 @@ def build_system_prompt(
             f"{gather_tags}"
             f"{craft_tags}"
             f"{mark_tags}"
-            "  [EQUIP: WeaponOrToolName] | [TARGET: Hostile | Passive | Clear]\n"
+            "  [EQUIP: WeaponOrTool] | [UNEQUIP: All|Head|Chest|Hands|Legs|Feet|Item] ([UNDRESS]/[DRESS]) | [TARGET: Hostile|Passive|Clear]\n"
             "Only include tags you want to perform. Sit/bed/device poses auto-walk to an unoccupied seat/bed/device near the player if one is nearby.\n"
             "[END SYSTEM CONTEXT]\n\n"
         )
@@ -495,6 +501,8 @@ def parse_action_response(
     face_expression: str | None = None
     partner_pose: str | None = None
     equip_on_partner: str | None = None
+    unequip_item: str | None = None
+    dress_item: str | None = None
     sing: str | None = None
     gather: str | None = None
     craft: tuple[str, int, str] | None = None
@@ -540,6 +548,10 @@ def parse_action_response(
             partner_pose = value
         elif tag in ("EQUIP_ON", "EQUIP_PARTNER", "PUT_ON", "RESTRAIN"):
             equip_on_partner = value
+        elif tag in ("UNEQUIP", "UNDRESS", "STRIP", "REMOVE_ARMOR", "REMOVE_CLOTHES", "TAKE_OFF"):
+            unequip_item = value
+        elif tag in ("DRESS", "REDRESS", "GET_DRESSED", "WEAR", "PUT_ON_CLOTHES"):
+            dress_item = value
         elif tag in ("SING", "SONG", "SONGWEAVE", "SPELLSONG"):
             sing = value
         elif tag in ("GATHER", "HARVEST", "MINE", "CHOP"):
@@ -563,8 +575,18 @@ def parse_action_response(
         elif tag in ("UNMARK", "FORGET_LANDMARK", "DELETE_LANDMARK", "REMOVE_LANDMARK"):
             unmark_location = value
 
-    # Strip every [TAG: ...] block cleanly from spoken prose
+    for bare_match in _BARE_WARDROBE_TAG_RE.finditer(raw_text):
+        btag = bare_match.group("tag").strip().upper()
+        if btag in ("UNDRESS", "STRIP", "UNEQUIP"):
+            if unequip_item is None:
+                unequip_item = "ALL"
+        elif btag in ("DRESS", "REDRESS", "GET_DRESSED"):
+            if dress_item is None:
+                dress_item = "ALL"
+
+    # Strip every [TAG: ...] and bare wardrobe [TAG] block cleanly from spoken prose
     stripped_prose = _TAG_BLOCK_RE.sub("", raw_text)
+    stripped_prose = _BARE_WARDROBE_TAG_RE.sub("", stripped_prose)
     stripped_prose = re.sub(r"[ \t]{2,}", " ", stripped_prose)
     stripped_prose = re.sub(r"\n{3,}", "\n\n", stripped_prose).strip()
 
@@ -588,6 +610,8 @@ def parse_action_response(
         face_expression=face_expression,
         partner_pose=partner_pose,
         equip_on_partner=equip_on_partner,
+        unequip_item=unequip_item,
+        dress_item=dress_item,
         sing=sing,
         gather=gather,
         craft=craft,

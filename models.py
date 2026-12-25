@@ -124,6 +124,8 @@ class ActionCommand(BaseModel):
     face_expression: str | None = None
     partner_pose: str | None = None
     equip_on_partner: str | None = None
+    unequip_item: str | None = None
+    dress_item: str | None = None
     sing: str | None = None
     gather: str | None = None
     craft: tuple[str, int, str] | None = None
@@ -168,6 +170,7 @@ OutboxCommandType = Literal[
     "SET_MODE",
     "MOVE_TO",
     "EQUIP_WEAPON",
+    "WARDROBE",
     "SET_TARGET",
     "USE_OBJECT",
     "PLAY_EMOTE",
