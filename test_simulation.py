@@ -2262,9 +2262,49 @@ def test_modhttp_and_env_helpers() -> None:
     logger.info("PASS: ModHttp.ini auto-patcher & .env helpers verified.")
 
 
+def test_gui_updater_helpers() -> None:
+    """Verify GitHub Releases version comparison and payload parsing for Kinthrall GUI updater."""
+    from gui_launcher import is_newer_version, parse_github_release_payload, parse_version_tuple
+
+    assert parse_version_tuple("v0.4.10") == (0, 4, 10)
+    assert parse_version_tuple("0.4.9") == (0, 4, 9)
+    assert is_newer_version("v0.4.10", "0.4.9") is True
+    assert is_newer_version("v0.4.10", "0.4.10") is False
+    assert is_newer_version("v0.4.9", "0.4.10") is False
+    assert is_newer_version("v0.5.0", "0.4.10") is True
+    assert is_newer_version("v1.0", "0.9.9") is True
+
+    sample_release = {
+        "tag_name": "v0.5.0",
+        "html_url": "https://github.com/goorooj/Kinthrall/releases/tag/v0.5.0",
+        "body": "Added auto-updater and wardrobe fixes.",
+        "draft": False,
+        "prerelease": False,
+        "assets": [
+            {
+                "name": "Kinthrall_Setup.exe",
+                "browser_download_url": "https://github.com/goorooj/Kinthrall/releases/download/v0.5.0/Kinthrall_Setup.exe",
+            }
+        ],
+    }
+    info = parse_github_release_payload(sample_release, current_version="0.4.10")
+    assert info is not None
+    assert info.latest_version == "0.5.0"
+    assert info.installer_name == "Kinthrall_Setup.exe"
+    assert info.installer_url.endswith("/Kinthrall_Setup.exe")
+    # Same or older version -> None
+    assert parse_github_release_payload(sample_release, current_version="0.5.0") is None
+    assert parse_github_release_payload(sample_release, current_version="0.6.0") is None
+    # Draft / prerelease ignored
+    assert parse_github_release_payload({**sample_release, "draft": True}, current_version="0.4.10") is None
+    assert parse_github_release_payload({**sample_release, "prerelease": True}, current_version="0.4.10") is None
+    logger.info("PASS: GUI GitHub release updater helpers verified.")
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     test_modhttp_and_env_helpers()
+    test_gui_updater_helpers()
     await test_kindroid_http_client_retries_and_cooldown()
     await test_full_world_simulation()
     await test_localhost_http_bridge()

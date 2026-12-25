@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Installer version (e.g. 0.4.9)"
+        description: "Installer version (e.g. 0.4.10)"
         required: false
-        default: "0.4.9"
+        default: "0.4.10"
 
 permissions:
   contents: write
@@ -43,7 +43,7 @@ jobs:
             if ("${{ github.ref }}" -like "refs/tags/v*") {
               $v = "${{ github.ref_name }}".TrimStart("v")
             } else {
-              $v = "0.4.9"
+              $v = "0.4.10"
             }
           }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append

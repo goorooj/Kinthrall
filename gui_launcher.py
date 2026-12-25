@@ -13,14 +13,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import dataclass
 import logging
 import os
 import queue
+import re
+import subprocess
 import sys
+import tempfile
 import threading
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+import httpx
 
 from config import BridgeConfig, configure_logging
 from main import run_service
@@ -36,7 +42,140 @@ from modhttp_helper import (
 )
 from paths import get_bundle_dir, get_data_dir
 
-APP_VERSION = "0.4.9"
+APP_VERSION = "0.4.10"
+GITHUB_REPO = "goorooj/Kinthrall"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_WEB = f"https://github.com/{GITHUB_REPO}/releases"
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateInfo:
+    """Metadata for a newer Kinthrall GitHub release."""
+
+    latest_version: str
+    tag_name: str
+    html_url: str
+    installer_url: str = ""
+    installer_name: str = ""
+    release_notes: str = ""
+
+
+def parse_version_tuple(version_str: str) -> tuple[int, ...]:
+    """Parse a semantic version string like 'v0.4.10' or '0.4.9' into an int tuple."""
+    cleaned = str(version_str or "").strip().lstrip("vV")
+    nums = [int(p) for p in re.findall(r"\d+", cleaned)[:4]]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer_version(latest: str, current: str = APP_VERSION) -> bool:
+    """Return True if *latest* is strictly newer than *current*."""
+    a = parse_version_tuple(latest)
+    b = parse_version_tuple(current)
+    width = max(len(a), len(b))
+    a_pad = a + (0,) * (width - len(a))
+    b_pad = b + (0,) * (width - len(b))
+    return a_pad > b_pad
+
+
+def parse_github_release_payload(
+    data: dict[str, Any],
+    current_version: str = APP_VERSION,
+) -> UpdateInfo | None:
+    """Extract ``UpdateInfo`` from a GitHub Releases API JSON payload if newer."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("draft") or data.get("prerelease"):
+        return None
+    tag = str(data.get("tag_name") or data.get("name") or "").strip()
+    if not tag or not is_newer_version(tag, current_version):
+        return None
+
+    html_url = str(data.get("html_url") or GITHUB_RELEASES_WEB).strip()
+    if not html_url.startswith("https://"):
+        html_url = GITHUB_RELEASES_WEB
+
+    installer_url = ""
+    installer_name = ""
+    for asset in data.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        aname = str(asset.get("name") or "").strip()
+        aurl = str(asset.get("browser_download_url") or "").strip()
+        if aname.lower().endswith(".exe") and "setup" in aname.lower() and aurl.startswith("https://"):
+            installer_url = aurl
+            installer_name = aname
+            break
+
+    notes_raw = str(data.get("body") or "").strip()
+    if len(notes_raw) > 550:
+        notes_raw = notes_raw[:547].rstrip() + "..."
+
+    return UpdateInfo(
+        latest_version=tag.lstrip("vV"),
+        tag_name=tag,
+        html_url=html_url,
+        installer_url=installer_url,
+        installer_name=installer_name,
+        release_notes=notes_raw,
+    )
+
+
+def check_for_github_update(
+    current_version: str = APP_VERSION,
+    *,
+    timeout: float = 8.0,
+) -> UpdateInfo | None:
+    """Query GitHub Releases API for a newer Kinthrall version."""
+    resp = httpx.get(
+        GITHUB_RELEASES_API,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"Kinthrall/{current_version}",
+        },
+        timeout=timeout,
+        follow_redirects=True,
+    )
+    resp.raise_for_status()
+    return parse_github_release_payload(resp.json(), current_version=current_version)
+
+
+def download_installer(
+    url: str,
+    version_label: str,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> Path:
+    """Download *url* into Windows %TEMP% atomically and return the local .exe path."""
+    if not url.startswith("https://"):
+        raise ValueError("Refusing non-HTTPS installer URL.")
+    safe_ver = re.sub(r"[^0-9A-Za-z._-]+", "_", version_label.strip()) or "latest"
+    dst = Path(tempfile.gettempdir()) / f"Kinthrall_Setup_{safe_ver}.exe"
+    tmp = dst.with_suffix(".exe.part")
+    with httpx.stream(
+        "GET",
+        url,
+        headers={"User-Agent": f"Kinthrall/{APP_VERSION}"},
+        timeout=60.0,
+        follow_redirects=True,
+    ) as resp:
+        resp.raise_for_status()
+        total = int(resp.headers.get("content-length") or 0)
+        done = 0
+        with tmp.open("wb") as fh:
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                done += len(chunk)
+                if on_progress is not None:
+                    on_progress(done, total)
+    if dst.exists():
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+    tmp.replace(dst)
+    return dst
 
 
 class _TkQueueLogHandler(logging.Handler):
@@ -185,6 +324,10 @@ def run_gui(*, autostart: bool = False) -> int:
             f"http://{host_var.get().strip() or '127.0.0.1'}:{port_var.get().strip() or '8765'}/health"
         ),
     ).pack(side="left", padx=3)
+
+    update_btn_var = tk.StringVar(value="Check Updates")
+    update_btn = ttk.Button(btn_col, textvariable=update_btn_var)
+    update_btn.pack(side="left", padx=3)
 
     # ------------------------------------------------------------------
     # Notebook tabs
@@ -657,6 +800,154 @@ def run_gui(*, autostart: bool = False) -> int:
 
     start_btn.configure(command=_toggle_bridge)
 
+    # ------------------------------------------------------------------
+    # Self-update checker & 1-click installer download
+    # ------------------------------------------------------------------
+    update_state: dict[str, Any] = {"busy": False, "available": None}
+
+    def _download_and_run_update(info: UpdateInfo) -> None:
+        if update_state["busy"]:
+            return
+        update_state["busy"] = True
+        update_btn.configure(state="disabled")
+        update_btn_var.set("Downloading...")
+        _append_log(f"[Update] Downloading {info.installer_name or 'Kinthrall_Setup.exe'} (v{info.latest_version})...")
+
+        def _worker() -> None:
+            last_pct = {"val": -1}
+
+            def _prog(done: int, total: int) -> None:
+                if total > 0:
+                    pct = int((done * 100) / total)
+                    if pct >= last_pct["val"] + 10 or pct == 100:
+                        last_pct["val"] = pct
+                        root.after(0, lambda p=pct: update_btn_var.set(f"Downloading {p}%"))
+
+            try:
+                exe_path = download_installer(info.installer_url, info.latest_version, on_progress=_prog)
+            except Exception as exc:
+                def _on_err(err_msg: str = str(exc)) -> None:
+                    update_state["busy"] = False
+                    update_btn.configure(state="normal")
+                    update_btn_var.set(f"Update v{info.latest_version}!")
+                    _append_log(f"[Update] Download failed: {err_msg}")
+                    if messagebox.askyesno(
+                        "Download Failed",
+                        f"Could not download the installer automatically:\n{err_msg}\n\nOpen the GitHub Releases page in your browser instead?",
+                    ):
+                        webbrowser.open(info.html_url)
+                root.after(0, _on_err)
+                return
+
+            def _launch_installer() -> None:
+                _append_log(f"[Update] Download complete: {exe_path}. Stopping bridge and launching installer...")
+                if is_running:
+                    _stop_bridge()
+                    if bridge_thread is not None and bridge_thread.is_alive():
+                        bridge_thread.join(timeout=2.5)
+                try:
+                    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                    )
+                    subprocess.Popen([str(exe_path)], creationflags=creationflags)
+                    root.destroy()
+                except Exception as exc:
+                    update_state["busy"] = False
+                    update_btn.configure(state="normal")
+                    update_btn_var.set(f"Update v{info.latest_version}!")
+                    messagebox.showerror("Launch Failed", f"Could not launch installer:\n{exe_path}\n\n{exc}")
+
+            root.after(0, _launch_installer)
+
+        threading.Thread(target=_worker, daemon=True, name="KinthrallUpdater").start()
+
+    def _prompt_update(info: UpdateInfo) -> None:
+        notes_block = f"\n\nWhat's new:\n{info.release_notes}" if info.release_notes else ""
+        is_frozen_win = bool(getattr(sys, "frozen", False)) and os.name == "nt"
+        if is_frozen_win and info.installer_url:
+            msg = (
+                f"A new version of Kinthrall is available!\n\n"
+                f"Current version: v{APP_VERSION}\n"
+                f"Latest version:  v{info.latest_version}"
+                f"{notes_block}\n\n"
+                f"Download and install now?\n"
+                f"(Your .env, API keys, registered Kins, and landmarks in %APPDATA%\\Kinthrall are kept safe.)"
+            )
+            if messagebox.askyesno("Update Available", msg):
+                _download_and_run_update(info)
+        else:
+            source_hint = (
+                "Since you are running from Python source, run 'git pull' or download the new installer from GitHub."
+                if not is_frozen_win
+                else "No Windows .exe installer asset was attached to this release yet."
+            )
+            msg = (
+                f"A new version of Kinthrall is available!\n\n"
+                f"Current version: v{APP_VERSION}\n"
+                f"Latest version:  v{info.latest_version}"
+                f"{notes_block}\n\n"
+                f"{source_hint}\n\nOpen GitHub Releases page now?"
+            )
+            if messagebox.askyesno("Update Available", msg):
+                webbrowser.open(info.html_url)
+
+    def _check_updates(*, silent: bool = False) -> None:
+        if update_state["busy"]:
+            return
+        cached: UpdateInfo | None = update_state.get("available")
+        if not silent and cached is not None:
+            _prompt_update(cached)
+            return
+
+        update_state["busy"] = True
+        if not silent:
+            update_btn.configure(state="disabled")
+            update_btn_var.set("Checking...")
+
+        def _worker() -> None:
+            try:
+                info = check_for_github_update(APP_VERSION)
+            except Exception as exc:
+                def _on_fail(err_msg: str = str(exc)) -> None:
+                    update_state["busy"] = False
+                    update_btn.configure(state="normal")
+                    update_btn_var.set("Check Updates")
+                    if not silent:
+                        _append_log(f"[Update] Check failed: {err_msg}")
+                        if messagebox.askyesno(
+                            "Update Check Failed",
+                            f"Could not reach GitHub Releases:\n{err_msg}\n\nOpen the Releases page in your browser?",
+                        ):
+                            webbrowser.open(GITHUB_RELEASES_WEB)
+                root.after(0, _on_fail)
+                return
+
+            def _on_done() -> None:
+                update_state["busy"] = False
+                update_btn.configure(state="normal")
+                if info is not None:
+                    update_state["available"] = info
+                    update_btn_var.set(f"Update v{info.latest_version}!")
+                    _append_log(
+                        f"[Update] New Kinthrall v{info.latest_version} available! Click 'Update v{info.latest_version}!' in the top bar."
+                    )
+                    if not silent:
+                        _prompt_update(info)
+                else:
+                    update_btn_var.set("Check Updates")
+                    if not silent:
+                        _append_log(f"[Update] You are running the latest version (v{APP_VERSION}).")
+                        messagebox.showinfo(
+                            "Up to Date",
+                            f"Kinthrall v{APP_VERSION} is already the latest release!",
+                        )
+
+            root.after(0, _on_done)
+
+        threading.Thread(target=_worker, daemon=True, name="KinthrallUpdateCheck").start()
+
+    update_btn.configure(command=lambda: _check_updates(silent=False))
+
     # Periodic UI pump for log lines & live Kin/addon counts
     def _ui_tick() -> None:
         for _ in range(80):
@@ -693,6 +984,7 @@ def run_gui(*, autostart: bool = False) -> int:
     _scan_conan_installs()
     _append_log(f"Kinthrall v{APP_VERSION} ready. Settings/data folder: {data_dir}")
     root.after(200, _ui_tick)
+    root.after(1500, lambda: _check_updates(silent=True))
     if autostart:
         root.after(400, _start_bridge)
 
