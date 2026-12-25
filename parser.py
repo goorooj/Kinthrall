@@ -503,6 +503,8 @@ def parse_action_response(
     equip_on_partner: str | None = None
     unequip_item: str | None = None
     dress_item: str | None = None
+    unequip_items: list[str] = []
+    dress_items: list[str] = []
     sing: str | None = None
     gather: str | None = None
     craft: tuple[str, int, str] | None = None
@@ -550,8 +552,10 @@ def parse_action_response(
             equip_on_partner = value
         elif tag in ("UNEQUIP", "UNDRESS", "STRIP", "REMOVE_ARMOR", "REMOVE_CLOTHES", "TAKE_OFF"):
             unequip_item = value
+            unequip_items.append(value)
         elif tag in ("DRESS", "REDRESS", "GET_DRESSED", "WEAR", "PUT_ON_CLOTHES"):
             dress_item = value
+            dress_items.append(value)
         elif tag in ("SING", "SONG", "SONGWEAVE", "SPELLSONG"):
             sing = value
         elif tag in ("GATHER", "HARVEST", "MINE", "CHOP"):
@@ -580,9 +584,11 @@ def parse_action_response(
         if btag in ("UNDRESS", "STRIP", "UNEQUIP"):
             if unequip_item is None:
                 unequip_item = "ALL"
+            unequip_items.append("ALL")
         elif btag in ("DRESS", "REDRESS", "GET_DRESSED"):
             if dress_item is None:
                 dress_item = "ALL"
+            dress_items.append("ALL")
 
     # Strip every [TAG: ...] and bare wardrobe [TAG] block cleanly from spoken prose
     stripped_prose = _TAG_BLOCK_RE.sub("", raw_text)
@@ -612,6 +618,8 @@ def parse_action_response(
         equip_on_partner=equip_on_partner,
         unequip_item=unequip_item,
         dress_item=dress_item,
+        unequip_items=unequip_items,
+        dress_items=dress_items,
         sing=sing,
         gather=gather,
         craft=craft,

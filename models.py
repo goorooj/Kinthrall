@@ -126,6 +126,8 @@ class ActionCommand(BaseModel):
     equip_on_partner: str | None = None
     unequip_item: str | None = None
     dress_item: str | None = None
+    unequip_items: list[str] = Field(default_factory=list)
+    dress_items: list[str] = Field(default_factory=list)
     sing: str | None = None
     gather: str | None = None
     craft: tuple[str, int, str] | None = None

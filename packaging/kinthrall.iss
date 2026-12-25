@@ -2,7 +2,7 @@
 ; Builds Kinthrall_Setup.exe from dist\Kinthrall\*
 
 #ifndef AppVersion
-  #define AppVersion "0.4.10"
+  #define AppVersion "0.4.11"
 #endif
 
 [Setup]

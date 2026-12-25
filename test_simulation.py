@@ -1179,12 +1179,52 @@ async def test_devious_desires_addon() -> None:
                 "WARDROBE|Thrall_DD_1|DRESS|ALL",
             ], f"Unexpected wardrobe commands: {wardrobe_lines}"
 
-            # Also verify German / specific item / partner unequip parsing & failure feedback
+            # Also verify German / specific item / partner unequip + multi-tag & comma-list support
             p_de = parse_action_response('[CHAT: "Ziehe mein Oberteil aus."] [UNEQUIP: Oberteil]')
             assert p_de.unequip_item == "Oberteil"
             assert p_de.chat_text == "Ziehe mein Oberteil aus."
             assert engine._parse_unequip_arg("Oberteil", "Nadia") == ("CHEST", "SELF")
             assert engine._parse_unequip_arg("Metal Collar | Lydia", "Nadia") == ("Metal Collar", "Lydia")
+
+            # Multi-tag [UNEQUIP: Head] [UNEQUIP: Chest] ... must emit ALL slots (not just the last one!)
+            p_multi = parse_action_response(
+                '[CHAT: "Taking off my whole armor."] '
+                '[UNEQUIP: Head] [UNEQUIP: Chest] [UNEQUIP: Hands] [UNEQUIP: Legs] [UNEQUIP: Feet]'
+            )
+            multi_cmds = await engine.apply_action_command(nadia, p_multi)
+            multi_lines = [format_command_as_line(c) for c in multi_cmds if c.command_type == "WARDROBE"]
+            assert multi_lines == [
+                "WARDROBE|Thrall_DD_1|UNEQUIP|HEAD",
+                "WARDROBE|Thrall_DD_1|UNEQUIP|CHEST",
+                "WARDROBE|Thrall_DD_1|UNEQUIP|HANDS",
+                "WARDROBE|Thrall_DD_1|UNEQUIP|LEGS",
+                "WARDROBE|Thrall_DD_1|UNEQUIP|FEET",
+            ], f"Multi-tag unequip failed: {multi_lines}"
+
+            # Comma-separated slot list [UNEQUIP: Head, Chest, Feet] must emit all slots for SELF
+            p_csv = parse_action_response('[CHAT: "Armor off."] [UNEQUIP: Head, Chest, Feet]')
+            csv_cmds = await engine.apply_action_command(nadia, p_csv)
+            csv_lines = [format_command_as_line(c) for c in csv_cmds if c.command_type == "WARDROBE"]
+            assert csv_lines == [
+                "WARDROBE|Thrall_DD_1|UNEQUIP|HEAD",
+                "WARDROBE|Thrall_DD_1|UNEQUIP|CHEST",
+                "WARDROBE|Thrall_DD_1|UNEQUIP|FEET",
+            ], f"Comma-list unequip failed: {csv_lines}"
+
+            # [UNEQUIP: Head] + [UNDRESS] collapses to single UNEQUIP|ALL
+            p_all_collapse = parse_action_response('[CHAT: "Everything off."] [UNEQUIP: Head] [UNDRESS]')
+            col_cmds = await engine.apply_action_command(nadia, p_all_collapse)
+            col_lines = [format_command_as_line(c) for c in col_cmds if c.command_type == "WARDROBE"]
+            assert col_lines == ["WARDROBE|Thrall_DD_1|UNEQUIP|ALL"], f"Collapse failed: {col_lines}"
+
+            # Multi-tag [DRESS]
+            p_dress_multi = parse_action_response('[CHAT: "Dressing up."] [DRESS: Chest] [DRESS: Legs]')
+            dm_cmds = await engine.apply_action_command(nadia, p_dress_multi)
+            dm_lines = [format_command_as_line(c) for c in dm_cmds if c.command_type == "WARDROBE"]
+            assert dm_lines == [
+                "WARDROBE|Thrall_DD_1|DRESS|CHEST",
+                "WARDROBE|Thrall_DD_1|DRESS|LEGS",
+            ], f"Multi-tag dress failed: {dm_lines}"
             await engine.handle_event(
                 InboxEvent(
                     event_type="POSE_EVENT",

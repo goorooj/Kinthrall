@@ -1830,30 +1830,75 @@ class WorldEngine:
     }
 
     @classmethod
+    def _normalize_wardrobe_token(cls, raw_item: str) -> str:
+        norm_key = re.sub(
+            r"^(?:my|her|his|all\s+my|all\s+of\s+my|the|mein(?:e|en|es)?|ihr(?:e|en|es)?|alle|alles)\s+",
+            "",
+            raw_item.strip(),
+            flags=re.IGNORECASE,
+        ).strip()
+        return cls._UNEQUIP_SLOT_ALIASES.get(norm_key.lower(), norm_key or "ALL")
+
+    @classmethod
+    def _parse_unequip_entries(cls, raw_arg: str, self_name: str = "") -> list[tuple[str, str]]:
+        """Parse one ``[UNEQUIP: ...]`` / ``[DRESS: ...]`` argument into ``[(query, target), ...]``.
+
+        Supports:
+        - ``All`` / ``Chest`` / ``Boots`` -> ``[("CHEST", "SELF")]``
+        - ``Head, Chest, Hands, Legs, Feet`` (comma-separated slot list) -> all slots for ``SELF``
+        - ``Metal Collar | Lydia`` or ``Boots from Lydia`` -> ``[("Metal Collar", "Lydia")]``
+        """
+        text = raw_arg.strip()
+        if not text:
+            return [("ALL", "SELF")]
+
+        if "|" in text:
+            parts = [p.strip() for p in text.split("|") if p.strip()]
+            raw_item = parts[0] if parts else "ALL"
+            target_name = parts[1] if len(parts) >= 2 else "SELF"
+            if target_name.strip().lower() in ("self", "me", "myself", self_name.strip().lower()):
+                target_name = "SELF"
+            return [(cls._normalize_wardrobe_token(raw_item), target_name)]
+
+        if " from " in text.lower():
+            idx = text.lower().rfind(" from ")
+            raw_item = text[:idx].strip()
+            target_name = text[idx + 6 :].strip() or "SELF"
+            if target_name.strip().lower() in ("self", "me", "myself", self_name.strip().lower()):
+                target_name = "SELF"
+            return [(cls._normalize_wardrobe_token(raw_item), target_name)]
+
+        if "," in text:
+            parts = [p.strip() for p in text.split(",") if p.strip()]
+            if len(parts) == 2:
+                second_clean = re.sub(
+                    r"^(?:my|her|his|the)\s+", "", parts[1], flags=re.IGNORECASE
+                ).strip().lower()
+                # If the 2nd token is NOT a wardrobe slot alias and not self, treat as partner name
+                if second_clean not in cls._UNEQUIP_SLOT_ALIASES and second_clean not in (
+                    "self",
+                    "me",
+                    "myself",
+                    self_name.strip().lower(),
+                ):
+                    return [(cls._normalize_wardrobe_token(parts[0]), parts[1])]
+            entries = [
+                (cls._normalize_wardrobe_token(part), "SELF")
+                for part in parts
+                if part
+            ]
+            return entries or [("ALL", "SELF")]
+
+        return [(cls._normalize_wardrobe_token(text), "SELF")]
+
+    @classmethod
     def _parse_unequip_arg(cls, raw_arg: str, self_name: str = "") -> tuple[str, str]:
         """Parse ``SlotOrItem [| TargetName]`` into ``(normalized_query, target_name)``.
 
         Defaults ``target_name`` to ``"SELF"`` so ``[UNDRESS]`` / ``[UNEQUIP: Chest]``
         always removes the Kin's own equipped clothing/armor unless a partner is named.
         """
-        text = raw_arg.strip()
-        if not text:
-            return "ALL", "SELF"
-        parts = [p.strip() for p in text.split("|") if p.strip()]
-        if len(parts) == 1 and " from " in text.lower():
-            idx = text.lower().rfind(" from ")
-            parts = [text[:idx].strip(), text[idx + 6 :].strip()]
-        elif len(parts) == 1 and "," in text:
-            parts = [p.strip() for p in text.split(",") if p.strip()]
-
-        raw_item = parts[0] if parts else "ALL"
-        norm_key = re.sub(r"^(?:my|her|his|all\s+my|all\s+of\s+my|the)\s+", "", raw_item.strip(), flags=re.IGNORECASE).strip()
-        item_query = cls._UNEQUIP_SLOT_ALIASES.get(norm_key.lower(), norm_key or "ALL")
-
-        target_name = parts[1] if len(parts) >= 2 else "SELF"
-        if target_name.strip().lower() in ("self", "me", "myself", self_name.strip().lower()):
-            target_name = "SELF"
-        return item_query, target_name
+        return cls._parse_unequip_entries(raw_arg, self_name)[0]
 
     @staticmethod
     def _parse_equip_on_arg(raw_arg: str, default_partner: str) -> tuple[str, str]:
@@ -1922,8 +1967,8 @@ class WorldEngine:
                 action.face_expression,
                 action.partner_pose,
                 action.equip_on_partner,
-                action.unequip_item,
-                action.dress_item,
+                action.unequip_items if len(action.unequip_items) > 1 else action.unequip_item,
+                action.dress_items if len(action.dress_items) > 1 else action.dress_item,
                 action.sing,
                 action.gather,
                 action.craft,
@@ -1946,8 +1991,8 @@ class WorldEngine:
                 action.face_expression,
                 action.partner_pose,
                 action.equip_on_partner,
-                action.unequip_item,
-                action.dress_item,
+                action.unequip_items if len(action.unequip_items) > 1 else action.unequip_item,
+                action.dress_items if len(action.dress_items) > 1 else action.dress_item,
                 action.sing,
                 action.gather,
                 action.craft,
@@ -1969,12 +2014,20 @@ class WorldEngine:
             )
 
         # Core wardrobe commands ([UNDRESS] / [UNEQUIP: ...] / [DRESS]) — work with or without DD addon!
-        if action.unequip_item:
-            unequip_q, target_unequip = self._parse_unequip_arg(
-                action.unequip_item,
-                thrall.thrall_name,
-            )
-            if unequip_q:
+        # Supports multiple tags per reply (e.g. [UNEQUIP: Head] [UNEQUIP: Chest] [UNEQUIP: Feet])
+        # and comma-separated slot lists (e.g. [UNEQUIP: Head, Chest, Hands, Legs, Feet]).
+        raw_unequips = action.unequip_items or ([action.unequip_item] if action.unequip_item else [])
+        if raw_unequips:
+            parsed_unequips: list[tuple[str, str]] = []
+            for raw_u in raw_unequips:
+                for uq, ut in self._parse_unequip_entries(raw_u, thrall.thrall_name):
+                    if uq and (uq, ut) not in parsed_unequips:
+                        parsed_unequips.append((uq, ut))
+            has_self_all = ("ALL", "SELF") in parsed_unequips
+            armor_slots = {"HEAD", "CHEST", "HANDS", "LEGS", "FEET"}
+            for unequip_q, target_unequip in parsed_unequips:
+                if has_self_all and target_unequip == "SELF" and unequip_q in armor_slots:
+                    continue
                 if target_unequip == "SELF":
                     outbox_cmds.append(
                         OutboxCommand(
@@ -1996,18 +2049,24 @@ class WorldEngine:
                         )
                     )
 
-        if action.dress_item:
-            dress_q, _ = self._parse_unequip_arg(
-                action.dress_item,
-                thrall.thrall_name,
-            )
-            outbox_cmds.append(
-                OutboxCommand(
-                    command_type="WARDROBE",
-                    thrall_id=thrall.thrall_id,
-                    payload={"action": "DRESS", "target": dress_q or "ALL"},
+        raw_dresses = action.dress_items or ([action.dress_item] if action.dress_item else [])
+        if raw_dresses:
+            parsed_dresses: list[str] = []
+            for raw_d in raw_dresses:
+                for dq, _ in self._parse_unequip_entries(raw_d, thrall.thrall_name):
+                    dq_clean = dq or "ALL"
+                    if dq_clean not in parsed_dresses:
+                        parsed_dresses.append(dq_clean)
+            if "ALL" in parsed_dresses:
+                parsed_dresses = ["ALL"]
+            for dress_q in parsed_dresses:
+                outbox_cmds.append(
+                    OutboxCommand(
+                        command_type="WARDROBE",
+                        thrall_id=thrall.thrall_id,
+                        payload={"action": "DRESS", "target": dress_q},
+                    )
                 )
-            )
 
         if action.combat_target:
             thrall.combat_target = action.combat_target
