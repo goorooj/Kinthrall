@@ -1902,13 +1902,17 @@ class WorldEngine:
 
     @staticmethod
     def _parse_equip_on_arg(raw_arg: str, default_partner: str) -> tuple[str, str]:
-        """Parse ``ItemName | PartnerName`` (or ``ItemName on PartnerName``) into ``(item, partner)``."""
+        """Parse ``ItemName | PartnerName`` (or ``ItemName on/an/auf PartnerName``) into ``(item, partner)``."""
         text = raw_arg.strip()
         parts = [p.strip() for p in text.split("|") if p.strip()]
-        if len(parts) == 1 and " on " in text.lower():
-            idx = text.lower().rfind(" on ")
-            parts = [text[:idx].strip(), text[idx + 4 :].strip()]
-        elif len(parts) == 1 and "," in text:
+        if len(parts) == 1:
+            low = text.lower()
+            for sep in (" on ", " onto ", " an ", " auf ", " für ", " fuer "):
+                if sep in low:
+                    idx = low.rfind(sep)
+                    parts = [text[:idx].strip(), text[idx + len(sep) :].strip()]
+                    break
+        if len(parts) == 1 and "," in text:
             parts = [p.strip() for p in text.split(",") if p.strip()]
         item_name = parts[0] if parts else ""
         partner_name = parts[1] if len(parts) >= 2 else (default_partner or "NEAREST")
@@ -1966,7 +1970,7 @@ class WorldEngine:
                 action.arm_pose,
                 action.face_expression,
                 action.partner_pose,
-                action.equip_on_partner,
+                action.equip_on_items if len(action.equip_on_items) > 1 else action.equip_on_partner,
                 action.unequip_items if len(action.unequip_items) > 1 else action.unequip_item,
                 action.dress_items if len(action.dress_items) > 1 else action.dress_item,
                 action.sing,
@@ -1990,7 +1994,7 @@ class WorldEngine:
                 action.arm_pose,
                 action.face_expression,
                 action.partner_pose,
-                action.equip_on_partner,
+                action.equip_on_items if len(action.equip_on_items) > 1 else action.equip_on_partner,
                 action.unequip_items if len(action.unequip_items) > 1 else action.unequip_item,
                 action.dress_items if len(action.dress_items) > 1 else action.dress_item,
                 action.sing,
@@ -2067,6 +2071,54 @@ class WorldEngine:
                         payload={"action": "DRESS", "target": dress_q},
                     )
                 )
+
+        # Core wardrobe [EQUIP_ON:] handled above via WARDROBE|DRESS / WARDROBE|EQUIP_ON
+        raw_equip_ons = action.equip_on_items or (
+            [action.equip_on_partner] if action.equip_on_partner else []
+        )
+        if raw_equip_ons:
+            seen_equip_ons: set[tuple[str, str]] = set()
+            for raw_eo in raw_equip_ons:
+                item_q, target_partner = self._parse_equip_on_arg(
+                    raw_eo,
+                    thrall.last_chat_player_name,
+                )
+                if not item_q:
+                    continue
+                if target_partner.strip().lower() in (
+                    "self",
+                    "me",
+                    "myself",
+                    "mich",
+                    "selbst",
+                    thrall.thrall_name.strip().lower(),
+                ):
+                    target_partner = "SELF"
+                key = (item_q.lower(), target_partner.lower())
+                if key in seen_equip_ons:
+                    continue
+                seen_equip_ons.add(key)
+                if target_partner == "SELF":
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="WARDROBE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"action": "DRESS", "target": item_q},
+                        )
+                    )
+                else:
+                    # Core WARDROBE|EQUIP_ON in ConanKindroidBridge (works with or without DD addon!)
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="WARDROBE",
+                            thrall_id=thrall.thrall_id,
+                            payload={
+                                "action": "EQUIP_ON",
+                                "target": item_q,
+                                "partner": target_partner,
+                            },
+                        )
+                    )
 
         if action.combat_target:
             thrall.combat_target = action.combat_target
@@ -2465,26 +2517,6 @@ class WorldEngine:
                             scene_q,
                             thrall.thrall_name,
                         )
-
-            if action.equip_on_partner:
-                item_q, target_partner = self._parse_equip_on_arg(
-                    action.equip_on_partner,
-                    thrall.last_chat_player_name,
-                )
-                if item_q:
-                    if target_partner.strip().lower() in ("self", "me", "myself", thrall.thrall_name.strip().lower()):
-                        target_partner = "SELF"
-                    outbox_cmds.append(
-                        OutboxCommand(
-                            command_type="PLAY_POSE",
-                            thrall_id=thrall.thrall_id,
-                            payload={
-                                "layer": "EQUIP_ON",
-                                "montage": item_q,
-                                "label": target_partner,
-                            },
-                        )
-                    )
 
         # Native Golem-style resource gathering ([GATHER: Wood|Stone|Iron|Coal|Brimstone|Fiber|Stop])
         if self.config.allow_thrall_gathering and action.gather:

@@ -908,6 +908,6 @@ def build_dd_prompt_section(context_hint: str = "", *, include_hints: bool = Tru
         "  [ARMS: ArmPose] (e.g. Converse - Arm On Hips (Both), Converse - Cover Face, Religion - Arms Pray, Surrender - Arms Up, Object - Read Book, Object - Hold Tankard, Cover Up (Top Only), Restraint - Behind Back, or Stop)\n"
         "  [FACE: Expression] (Happy, Smile, Smirk, Wink, Blush, Pleading, Lustful, Bite Lip, Ahegao, Angry, Pout, Scared, Tired, Closed Eyes, or Stop)\n"
         "  [PARTNER_POSE: SceneName | PartnerName] (2-actor: Hug, Romantic Kiss, Cuddle 1, Sitting - Lie Head On Lap, Sit On Lap, Spooning (Left), Carry - Bridal, Massage - Back, Held And Spanked, Scold & Kneel, Kiss Feet, Cowgirl - Standard, Missionary - Standard, Doggy - Standard, Blowjob - Kneeling, Fingering, Lesbian - Scissoring; add | swap; [POSE: Stop] ends)\n"
-        "  [EQUIP_ON: ItemName | PartnerName] (equip a wearable/collar/restraint from Inventory onto a nearby player, companion, or Self)\n"
+        "  [EQUIP_ON: ItemName | PartnerName] (put a wearable/collar/restraint from Inventory onto ANOTHER nearby player or companion; use [DRESS] for yourself)\n"
         f"{ctx_line}"
     )

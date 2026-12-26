@@ -351,7 +351,7 @@ def build_system_prompt(
             f"{gather_tags}"
             f"{craft_tags}"
             f"{mark_tags}"
-            "  [EQUIP: WeaponOrTool] | [UNEQUIP: All|Head|Chest|Hands|Legs|Feet|Item] ([UNDRESS]/[DRESS]) | [TARGET: Hostile|Passive|Clear]\n"
+            "  [EQUIP: WeaponOrTool] | [UNDRESS] / [UNEQUIP: SlotOrItem] | [DRESS] / [DRESS: Item] (put on your own armor/clothes) | [TARGET: Hostile|Passive|Clear]\n"
             "Only include tags you want to perform. Sit/bed/device poses auto-walk to an unoccupied seat/bed/device near the player if one is nearby.\n"
             "[END SYSTEM CONTEXT]\n\n"
         )
@@ -501,6 +501,7 @@ def parse_action_response(
     face_expression: str | None = None
     partner_pose: str | None = None
     equip_on_partner: str | None = None
+    equip_on_items: list[str] = []
     unequip_item: str | None = None
     dress_item: str | None = None
     unequip_items: list[str] = []
@@ -550,6 +551,7 @@ def parse_action_response(
             partner_pose = value
         elif tag in ("EQUIP_ON", "EQUIP_PARTNER", "PUT_ON", "RESTRAIN"):
             equip_on_partner = value
+            equip_on_items.append(value)
         elif tag in ("UNEQUIP", "UNDRESS", "STRIP", "REMOVE_ARMOR", "REMOVE_CLOTHES", "TAKE_OFF"):
             unequip_item = value
             unequip_items.append(value)
@@ -616,6 +618,7 @@ def parse_action_response(
         face_expression=face_expression,
         partner_pose=partner_pose,
         equip_on_partner=equip_on_partner,
+        equip_on_items=equip_on_items,
         unequip_item=unequip_item,
         dress_item=dress_item,
         unequip_items=unequip_items,

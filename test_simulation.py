@@ -1126,7 +1126,7 @@ async def test_devious_desires_addon() -> None:
             await engine.drain_prompts(max_cycles=5)
             assert any("Lydia stepped away" in p for p in sent_prompts)
 
-            # 7. [EQUIP_ON: Metal Collar | Lydia] -> emits PLAY_POSE|EQUIP_ON + EQUIP_ON_OK notifies Lydia
+            # 7. [EQUIP_ON: Metal Collar | Lydia] -> emits core WARDROBE|EQUIP_ON + EQUIP_ON_OK notifies Lydia
             await ipc.drain_outbox()
             reply_queue.extend(
                 [
@@ -1143,9 +1143,9 @@ async def test_devious_desires_addon() -> None:
             )
             await engine.drain_prompts(max_cycles=3)
             out_eq = await ipc.drain_outbox()
-            eq_cmds = [c for c in out_eq if c.command_type == "PLAY_POSE" and c.payload.get("layer") == "EQUIP_ON"]
+            eq_cmds = [c for c in out_eq if c.command_type == "WARDROBE" and c.payload.get("action") == "EQUIP_ON"]
             assert len(eq_cmds) == 1
-            assert format_command_as_line(eq_cmds[0]) == "PLAY_POSE|Thrall_DD_1|EQUIP_ON|Metal Collar|Lydia"
+            assert format_command_as_line(eq_cmds[0]) == "WARDROBE|Thrall_DD_1|EQUIP_ON|Metal Collar|Lydia"
 
             # Simulate UE5 confirming EQUIP_ON_OK -> Lydia receives World Action notification
             await engine.handle_event(
@@ -1225,6 +1225,21 @@ async def test_devious_desires_addon() -> None:
                 "WARDROBE|Thrall_DD_1|DRESS|CHEST",
                 "WARDROBE|Thrall_DD_1|DRESS|LEGS",
             ], f"Multi-tag dress failed: {dm_lines}"
+
+            # Multi-tag & German [EQUIP_ON:] — partner targets -> WARDROBE|EQUIP_ON, self target -> WARDROBE|DRESS!
+            p_eo_multi = parse_action_response(
+                '[CHAT: "Putting these on."] '
+                '[EQUIP_ON: Leather Collar an Silas] [EQUIP_ON: Iron Cuffs | Silas] '
+                '[EQUIP_ON: Champion\'s Boots | Nadia] [EQUIP_ON: Champion\'s Helmet | Nadia]'
+            )
+            eo_cmds = await engine.apply_action_command(nadia, p_eo_multi)
+            eo_all_lines = [format_command_as_line(c) for c in eo_cmds if c.command_type == "WARDROBE"]
+            assert eo_all_lines == [
+                "WARDROBE|Thrall_DD_1|EQUIP_ON|Leather Collar|Silas",
+                "WARDROBE|Thrall_DD_1|EQUIP_ON|Iron Cuffs|Silas",
+                "WARDROBE|Thrall_DD_1|DRESS|Champion's Boots",
+                "WARDROBE|Thrall_DD_1|DRESS|Champion's Helmet",
+            ], f"Multi-tag EQUIP_ON failed: {eo_all_lines}"
             await engine.handle_event(
                 InboxEvent(
                     event_type="POSE_EVENT",

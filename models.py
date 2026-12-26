@@ -124,6 +124,7 @@ class ActionCommand(BaseModel):
     face_expression: str | None = None
     partner_pose: str | None = None
     equip_on_partner: str | None = None
+    equip_on_items: list[str] = Field(default_factory=list)
     unequip_item: str | None = None
     dress_item: str | None = None
     unequip_items: list[str] = Field(default_factory=list)
