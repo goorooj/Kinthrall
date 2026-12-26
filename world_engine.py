@@ -2018,19 +2018,38 @@ class WorldEngine:
             )
 
         # Core wardrobe commands ([UNDRESS] / [UNEQUIP: ...] / [DRESS]) — work with or without DD addon!
-        # Supports multiple tags per reply (e.g. [UNEQUIP: Head] [UNEQUIP: Chest] [UNEQUIP: Feet])
-        # and comma-separated slot lists (e.g. [UNEQUIP: Head, Chest, Hands, Legs, Feet]).
+        # Supports:
+        #   - Self: [UNDRESS], [UNEQUIP: Head] [UNEQUIP: Chest], [UNEQUIP: Head, Chest, Feet], [DRESS], [DRESS: Helmet]
+        #   - Companion / Player: [UNEQUIP: Helmet | Clara], [UNDRESS: Clara], [UNEQUIP: All | Daddy], [DRESS: Clara]
         raw_unequips = action.unequip_items or ([action.unequip_item] if action.unequip_item else [])
         if raw_unequips:
             parsed_unequips: list[tuple[str, str]] = []
             for raw_u in raw_unequips:
                 for uq, ut in self._parse_unequip_entries(raw_u, thrall.thrall_name):
-                    if uq and (uq, ut) not in parsed_unequips:
+                    if not uq:
+                        continue
+                    # Support shorthand [UNDRESS: Clara] / [UNDRESS: Daddy] when sole arg is a companion or player name
+                    if ut == "SELF" and uq.lower() not in self._UNEQUIP_SLOT_ALIASES:
+                        named_kin = self._find_kin_by_name(
+                            uq,
+                            exclude_thrall_id=thrall.thrall_id,
+                            exclude_kin_id=thrall.kin_id,
+                        )
+                        if named_kin is not None:
+                            uq, ut = "ALL", named_kin.thrall_name
+                        elif (
+                            thrall.last_chat_player_name
+                            and uq.strip().lower() == thrall.last_chat_player_name.strip().lower()
+                        ):
+                            uq, ut = "ALL", thrall.last_chat_player_name
+                    if (uq, ut) not in parsed_unequips:
                         parsed_unequips.append((uq, ut))
-            has_self_all = ("ALL", "SELF") in parsed_unequips
+
+            # Collapse individual armor slots per target when ALL is already queued for that target
+            targets_with_all = {ut for uq, ut in parsed_unequips if uq == "ALL"}
             armor_slots = {"HEAD", "CHEST", "HANDS", "LEGS", "FEET"}
             for unequip_q, target_unequip in parsed_unequips:
-                if has_self_all and target_unequip == "SELF" and unequip_q in armor_slots:
+                if target_unequip in targets_with_all and unequip_q in armor_slots:
                     continue
                 if target_unequip == "SELF":
                     outbox_cmds.append(
@@ -2040,37 +2059,95 @@ class WorldEngine:
                             payload={"action": "UNEQUIP", "target": unequip_q},
                         )
                     )
-                elif self.dd_addon_active:
-                    outbox_cmds.append(
-                        OutboxCommand(
-                            command_type="PLAY_POSE",
-                            thrall_id=thrall.thrall_id,
-                            payload={
-                                "layer": "UNEQUIP",
-                                "montage": unequip_q,
-                                "label": target_unequip,
-                            },
-                        )
+                else:
+                    # If target is another registered Kin (e.g. Ashley undressing Clara),
+                    # dispatch WARDROBE|UNEQUIP directly to that Kin's thrall_id!
+                    target_kin = self._find_kin_by_name(
+                        target_unequip,
+                        exclude_thrall_id=thrall.thrall_id,
+                        exclude_kin_id=thrall.kin_id,
                     )
+                    if target_kin is not None:
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="WARDROBE",
+                                thrall_id=target_kin.thrall_id,
+                                payload={"action": "UNEQUIP", "target": unequip_q},
+                            )
+                        )
+                    else:
+                        # Player or unregistered NPC -> pass PartnerName to UE5 core ExecuteWardrobe
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="WARDROBE",
+                                thrall_id=thrall.thrall_id,
+                                payload={
+                                    "action": "UNEQUIP",
+                                    "target": unequip_q,
+                                    "partner": target_unequip,
+                                },
+                            )
+                        )
 
         raw_dresses = action.dress_items or ([action.dress_item] if action.dress_item else [])
         if raw_dresses:
-            parsed_dresses: list[str] = []
+            parsed_dresses: list[tuple[str, str]] = []
             for raw_d in raw_dresses:
-                for dq, _ in self._parse_unequip_entries(raw_d, thrall.thrall_name):
+                for dq, dt in self._parse_unequip_entries(raw_d, thrall.thrall_name):
                     dq_clean = dq or "ALL"
-                    if dq_clean not in parsed_dresses:
-                        parsed_dresses.append(dq_clean)
-            if "ALL" in parsed_dresses:
-                parsed_dresses = ["ALL"]
-            for dress_q in parsed_dresses:
-                outbox_cmds.append(
-                    OutboxCommand(
-                        command_type="WARDROBE",
-                        thrall_id=thrall.thrall_id,
-                        payload={"action": "DRESS", "target": dress_q},
+                    if dt == "SELF" and dq_clean.lower() not in self._UNEQUIP_SLOT_ALIASES:
+                        named_kin = self._find_kin_by_name(
+                            dq_clean,
+                            exclude_thrall_id=thrall.thrall_id,
+                            exclude_kin_id=thrall.kin_id,
+                        )
+                        if named_kin is not None:
+                            dq_clean, dt = "ALL", named_kin.thrall_name
+                        elif (
+                            thrall.last_chat_player_name
+                            and dq_clean.strip().lower() == thrall.last_chat_player_name.strip().lower()
+                        ):
+                            dq_clean, dt = "ALL", thrall.last_chat_player_name
+                    if (dq_clean, dt) not in parsed_dresses:
+                        parsed_dresses.append((dq_clean, dt))
+            dress_targets_with_all = {dt for dq, dt in parsed_dresses if dq == "ALL"}
+            for dress_q, target_dress in parsed_dresses:
+                if target_dress in dress_targets_with_all and dress_q != "ALL":
+                    continue
+                if target_dress == "SELF":
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="WARDROBE",
+                            thrall_id=thrall.thrall_id,
+                            payload={"action": "DRESS", "target": dress_q},
+                        )
                     )
-                )
+                else:
+                    target_kin = self._find_kin_by_name(
+                        target_dress,
+                        exclude_thrall_id=thrall.thrall_id,
+                        exclude_kin_id=thrall.kin_id,
+                    )
+                    if target_kin is not None:
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="WARDROBE",
+                                thrall_id=target_kin.thrall_id,
+                                payload={"action": "DRESS", "target": dress_q},
+                            )
+                        )
+                    else:
+                        outbox_cmds.append(
+                            OutboxCommand(
+                                command_type="WARDROBE",
+                                thrall_id=thrall.thrall_id,
+                                payload={
+                                    "action": "DRESS",
+                                    "target": dress_q,
+                                    "partner": target_dress,
+                                },
+                            )
+                        )
 
         # Core wardrobe [EQUIP_ON:] handled above via WARDROBE|DRESS / WARDROBE|EQUIP_ON
         raw_equip_ons = action.equip_on_items or (

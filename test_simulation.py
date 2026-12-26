@@ -1240,6 +1240,27 @@ async def test_devious_desires_addon() -> None:
                 "WARDROBE|Thrall_DD_1|DRESS|Champion's Boots",
                 "WARDROBE|Thrall_DD_1|DRESS|Champion's Helmet",
             ], f"Multi-tag EQUIP_ON failed: {eo_all_lines}"
+
+            # Kin-to-Kin & Kin-to-Player undress/dress:
+            # [UNEQUIP: Helmet | Lydia] / [UNDRESS: Lydia] -> dispatches WARDROBE directly to Lydia's thrall_id!
+            # [UNEQUIP: Helmet | Conan] -> dispatches WARDROBE with PartnerName='Conan' to UE5!
+            p_k2k_un = parse_action_response(
+                '[CHAT: "Let me take your helmet off, Lydia."] [UNEQUIP: Helmet | Lydia] [UNDRESS: Conan]'
+            )
+            k2k_cmds = await engine.apply_action_command(nadia, p_k2k_un)
+            k2k_lines = [format_command_as_line(c) for c in k2k_cmds if c.command_type == "WARDROBE"]
+            assert k2k_lines == [
+                "WARDROBE|Thrall_DD_2|UNEQUIP|HEAD",
+                "WARDROBE|Thrall_DD_1|UNEQUIP|ALL|Conan",
+            ], f"Partner UNEQUIP/UNDRESS failed: {k2k_lines}"
+
+            p_k2k_all = parse_action_response('[CHAT: "Undressing Lydia."] [UNDRESS: Lydia] [DRESS: Lydia]')
+            k2k_all_cmds = await engine.apply_action_command(nadia, p_k2k_all)
+            k2k_all_lines = [format_command_as_line(c) for c in k2k_all_cmds if c.command_type == "WARDROBE"]
+            assert k2k_all_lines == [
+                "WARDROBE|Thrall_DD_2|UNEQUIP|ALL",
+                "WARDROBE|Thrall_DD_2|DRESS|ALL",
+            ], f"Shorthand [UNDRESS: Lydia] / [DRESS: Lydia] failed: {k2k_all_lines}"
             await engine.handle_event(
                 InboxEvent(
                     event_type="POSE_EVENT",

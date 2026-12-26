@@ -351,7 +351,7 @@ def build_system_prompt(
             f"{gather_tags}"
             f"{craft_tags}"
             f"{mark_tags}"
-            "  [EQUIP: WeaponOrTool] | [UNDRESS] / [UNEQUIP: SlotOrItem] | [DRESS] / [DRESS: Item] (put on your own armor/clothes) | [TARGET: Hostile|Passive|Clear]\n"
+            "  [EQUIP: WeaponOrTool] | [UNDRESS] / [UNEQUIP: SlotOrItem (| Partner)] | [DRESS] / [DRESS: Item (| Partner)] | [TARGET: Hostile|Passive|Clear]\n"
             "Only include tags you want to perform. Sit/bed/device poses auto-walk to an unoccupied seat/bed/device near the player if one is nearby.\n"
             "[END SYSTEM CONTEXT]\n\n"
         )

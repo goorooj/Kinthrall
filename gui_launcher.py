@@ -42,7 +42,7 @@ from modhttp_helper import (
 )
 from paths import get_bundle_dir, get_data_dir
 
-APP_VERSION = "0.4.12"
+APP_VERSION = "0.4.13"
 GITHUB_REPO = "goorooj/Kinthrall"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_WEB = f"https://github.com/{GITHUB_REPO}/releases"
