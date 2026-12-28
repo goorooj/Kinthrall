@@ -2191,7 +2191,22 @@ class WorldEngine:
                 if key in seen_equip_ons:
                     continue
                 seen_equip_ons.add(key)
-                if target_partner == "SELF":
+                if self.dd_addon_active:
+                    # When Kinthrall_DeviousDesires is active, route [EQUIP_ON:] to BP_KindroidDDPoseAddon
+                    # which handles BOTH vanilla armor slots AND Devious Desires / ACS accessory slots (0..255)
+                    # on Player, Self, and Other Thralls, plus fires EQUIP_ON_OK/FAILED feedback!
+                    outbox_cmds.append(
+                        OutboxCommand(
+                            command_type="PLAY_POSE",
+                            thrall_id=thrall.thrall_id,
+                            payload={
+                                "layer": "EQUIP_ON",
+                                "montage": item_q,
+                                "label": target_partner,
+                            },
+                        )
+                    )
+                elif target_partner == "SELF":
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="WARDROBE",
@@ -2200,7 +2215,7 @@ class WorldEngine:
                         )
                     )
                 else:
-                    # Core WARDROBE|EQUIP_ON in ConanKindroidBridge (works with or without DD addon!)
+                    # Core WARDROBE|EQUIP_ON in ConanKindroidBridge (vanilla fallback without DD addon)
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="WARDROBE",
