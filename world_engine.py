@@ -619,6 +619,12 @@ class WorldEngine:
                     base_record.nearby_players_count if base_record else 0,
                 )
             ),
+            is_mounted=bool(
+                p.get(
+                    "is_mounted",
+                    base_record.is_mounted if base_record else False,
+                )
+            ),
             conversation_turns=dict(base_record.conversation_turns) if base_record else {},
             conversation_cooldown_until=(
                 dict(base_record.conversation_cooldown_until) if base_record else {}
@@ -719,9 +725,16 @@ class WorldEngine:
             thrall.nearby_objects = self._parse_inventory_items(p["nearby_objects"])
         if "mode" in p:
             try:
-                thrall.mode = ThrallMode(str(p["mode"]).upper())
+                synced_mode = ThrallMode(str(p["mode"]).upper())
+                thrall.mode = synced_mode
+                if synced_mode == ThrallMode.FOLLOW:
+                    thrall.target_pos = None
+                    thrall.target_location_name = None
+                    self._pending_gather_after_move.pop(thrall.thrall_id, None)
             except ValueError:
                 pass
+        if "is_mounted" in p:
+            thrall.is_mounted = bool(p["is_mounted"])
         if "combat_target" in p and p["combat_target"]:
             thrall.combat_target = str(p["combat_target"])
 
@@ -754,7 +767,8 @@ class WorldEngine:
         )
 
         # Player just entered this Kin's sector -> emit single SPAWN_OR_TELEPORT sync packet
-        if prev_count == 0 and new_count > 0:
+        # (never yank a mounted thrall off their horse!)
+        if prev_count == 0 and new_count > 0 and not thrall.is_mounted:
             sync_cmd = OutboxCommand(
                 command_type="SPAWN_OR_TELEPORT",
                 thrall_id=thrall.thrall_id,
@@ -2207,20 +2221,35 @@ class WorldEngine:
                 )
             )
 
+        # Mounted-Thralls guard: while riding a horse, suppress unintentional ground/movement
+        # tags that would unfollow or yank the rider out of the saddle unless the AI explicitly
+        # requested dismounting via [MODE: GUARD] or [MODE: AUTONOMOUS].
+        explicit_dismount = thrall.is_mounted and action.mode in (
+            ThrallMode.GUARD,
+            ThrallMode.AUTONOMOUS,
+        )
+        mounted_hold = thrall.is_mounted and not explicit_dismount
+        if explicit_dismount:
+            thrall.is_mounted = False
+
         mode_emitted = False
         if action.mode is not None:
-            thrall.mode = action.mode
-            if action.mode != ThrallMode.AUTONOMOUS and action.move_target is None:
-                thrall.target_pos = None
-                thrall.target_location_name = None
-            outbox_cmds.append(
-                OutboxCommand(
-                    command_type="SET_MODE",
-                    thrall_id=thrall.thrall_id,
-                    payload={"mode": action.mode.value},
+            if mounted_hold and action.mode == ThrallMode.FOLLOW and thrall.mode == ThrallMode.FOLLOW:
+                # Already following on horseback — avoid re-running ExecuteSetMode("FOLLOW")
+                pass
+            else:
+                thrall.mode = action.mode
+                if action.mode != ThrallMode.AUTONOMOUS and action.move_target is None:
+                    thrall.target_pos = None
+                    thrall.target_location_name = None
+                outbox_cmds.append(
+                    OutboxCommand(
+                        command_type="SET_MODE",
+                        thrall_id=thrall.thrall_id,
+                        payload={"mode": action.mode.value},
+                    )
                 )
-            )
-            mode_emitted = True
+                mode_emitted = True
 
         if action.mark_location:
             ok, saved_name = self.locations.set_personal(
@@ -2257,7 +2286,7 @@ class WorldEngine:
                     thrall.owner_steam_id,
                 )
 
-        if action.move_target is not None:
+        if action.move_target is not None and not mounted_hold:
             dest_pos: Position | None = None
             dest_name: str | None = None
             if isinstance(action.move_target, Position):
@@ -2329,7 +2358,7 @@ class WorldEngine:
                     )
                 )
 
-        if action.use_object:
+        if action.use_object and not mounted_hold:
             obj_name = action.use_object.strip()
             if obj_name.upper() not in {"STOP", "NONE", "CANCEL", "LEAVE"}:
                 if thrall.mode == ThrallMode.FOLLOW:
@@ -2358,7 +2387,9 @@ class WorldEngine:
                 )
             )
 
-        if action.emote:
+        if action.emote and (
+            not mounted_hold or action.emote.strip().upper() in {"STOP", "NONE", "CANCEL"}
+        ):
             emote_clean = action.emote.strip()
             emote_furn_q = (
                 infer_furniture_query_for_pose(
@@ -2412,7 +2443,7 @@ class WorldEngine:
 
         # Devious Desires addon pose commands (active ONLY when Kinthrall_DeviousDesires registered)
         if self.dd_addon_active:
-            if action.pose:
+            if action.pose and (not mounted_hold or action.pose.strip().upper() in STOP_KEYWORDS):
                 raw_pose = action.pose.strip()
                 if raw_pose.upper() in STOP_KEYWORDS:
                     thrall.active_pose = ""
@@ -2535,7 +2566,9 @@ class WorldEngine:
                             thrall.thrall_name,
                         )
 
-            if action.partner_pose:
+            if action.partner_pose and (
+                not mounted_hold or action.partner_pose.strip().upper() in STOP_KEYWORDS
+            ):
                 scene_q, partner_name, swap_roles = self._parse_partner_pose_arg(
                     action.partner_pose,
                     thrall.last_chat_player_name,
@@ -2596,7 +2629,9 @@ class WorldEngine:
                         )
 
         # Native Golem-style resource gathering ([GATHER: Wood|Stone|Iron|Coal|Brimstone|Fiber|Stop])
-        if self.config.allow_thrall_gathering and action.gather:
+        if self.config.allow_thrall_gathering and action.gather and (
+            not mounted_hold or normalize_resource_category(action.gather) == "STOP"
+        ):
             cat = normalize_resource_category(action.gather)
             if cat == "STOP":
                 self._pending_gather_after_move.pop(thrall.thrall_id, None)
@@ -2649,7 +2684,7 @@ class WorldEngine:
                         )
 
         # Workstation / Chest item transfers ([STORE: ...] / [TAKE: ...], supports multiple tags per reply!)
-        if self.config.allow_thrall_crafting:
+        if self.config.allow_thrall_crafting and not mounted_hold:
             store_list = action.stores or ([action.store] if action.store else [])
             for item_q, station_q, qty in store_list:
                 resolved_item = self.crafting_catalog.resolve_item_template_id(item_q)
@@ -3154,7 +3189,7 @@ class WorldEngine:
         tod = current_time_of_day()
 
         for thrall in self.registry.all():
-            if not thrall.is_online:
+            if not thrall.is_online or thrall.is_mounted:
                 continue
             idle_sec = ts - thrall.last_active_ts
             if idle_sec < self.config.heartbeat_interval_sec:

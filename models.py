@@ -98,6 +98,7 @@ class ThrallRecord(BaseModel):
     last_chat_player_name: str = ""
     combat_target: str = CombatTargetPolicy.HOSTILE.value
     nearby_players_count: int = 0
+    is_mounted: bool = False
     conversation_turns: dict[str, int] = Field(default_factory=dict)
     conversation_cooldown_until: dict[str, float] = Field(default_factory=dict)
     last_human_chat_ts: float = 0.0

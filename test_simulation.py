@@ -2377,6 +2377,102 @@ def test_gui_updater_helpers() -> None:
     logger.info("PASS: GUI GitHub release updater helpers verified.")
 
 
+async def test_mounted_thralls_compatibility() -> None:
+    """Verify Mounted Thralls live mode/mounted sync, horseback prompt, and dismount protection."""
+    from parser import build_system_prompt
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        cfg = BridgeConfig(
+            kindroid_api_key="kn_test",
+            ipc_dir=tmp_dir,
+            registry_path=tmp_dir / "kin_registry.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            heartbeat_interval_sec=60,
+        )
+        registry = KinRegistry(cfg.registry_path)
+        locations = LocationDirectory(cfg.locations_path)
+        ipc = IPCBridge(cfg.ipc_dir)
+        kindroid = KindroidClient("kn_test")
+        fake_now = [1000.0]
+        engine = WorldEngine(cfg, registry, locations, kindroid, ipc, clock=lambda: fake_now[0])
+
+        # Register Kin initially in AUTONOMOUS with a stale target_pos
+        await engine.handle_event(
+            InboxEvent(
+                event_type="KIN_REGISTER",
+                thrall_id="thrall_mount_1",
+                payload={
+                    "thrall_name": "Lianeele",
+                    "kin_id": "kin_mount_1",
+                    "owner_steam_id": "owner_1",
+                    "mode": "AUTONOMOUS",
+                    "pos": {"x": 100.0, "y": 200.0, "z": 50.0},
+                    "nearby_players_count": 1,
+                },
+            )
+        )
+        rec = registry.get("thrall_mount_1")
+        assert rec is not None
+        rec.target_pos = Position(x=5000.0, y=5000.0, z=50.0)
+        rec.target_location_name = "Sepermeru"
+
+        # 1. Player clicks Follow in Conan radial menu & thrall mounts a horse -> STATE_SYNC
+        await engine.handle_event(
+            InboxEvent(
+                event_type="STATE_SYNC",
+                thrall_id="thrall_mount_1",
+                payload={"mode": "FOLLOW", "is_mounted": True},
+            )
+        )
+        assert rec.mode == ThrallMode.FOLLOW
+        assert rec.is_mounted is True
+        assert rec.target_pos is None and rec.target_location_name is None
+
+        # 2. System prompt tells Kindroid she is on horseback
+        prompt = build_system_prompt(rec, "Let's ride!", location_label="Noob River")
+        assert "Mounted=On Horseback" in prompt
+        assert "currently riding a horse" in prompt
+
+        # 3. Ground/movement/emote/use/gather tags are suppressed while mounted; CHAT + EQUIP still pass
+        mounted_action = parse_action_response(
+            'Riding beside you! [CHAT: "On your flank!"] [MODE: FOLLOW] [MOVE: WANDER] [EMOTE: Wave] [USE: Chair] [EQUIP: Bow]'
+        )
+        cmds = await engine.apply_action_command(rec, mounted_action)
+        cmd_types = [c.command_type for c in cmds]
+        assert "LOCAL_CHAT" in cmd_types
+        assert "EQUIP_WEAPON" in cmd_types
+        assert "SET_MODE" not in cmd_types  # redundant FOLLOW skipped while mounted
+        assert "MOVE_TO" not in cmd_types
+        assert "PLAY_EMOTE" not in cmd_types
+        assert "USE_OBJECT" not in cmd_types
+        assert rec.is_mounted is True
+
+        # 4. Idle heartbeat & SPAWN_OR_TELEPORT are skipped while mounted
+        fake_now[0] += 3600.0
+        assert engine.run_heartbeat_pass() == []
+
+        rec.nearby_players_count = 0
+        await ipc.drain_outbox()
+        await engine.handle_event(
+            InboxEvent(
+                event_type="PLAYER_PROXIMITY_UPDATE",
+                thrall_id="thrall_mount_1",
+                payload={"nearby_players_count": 1},
+            )
+        )
+        pending = ipc.read_outbox()
+        assert all(c.command_type != "SPAWN_OR_TELEPORT" for c in pending)
+
+        # 5. Explicit [MODE: GUARD] cleanly allows dismount
+        dismount_action = parse_action_response('Stopping here. [CHAT: "Dismounting!"] [MODE: GUARD]')
+        cmds2 = await engine.apply_action_command(rec, dismount_action)
+        assert any(c.command_type == "SET_MODE" and c.payload.get("mode") == "GUARD" for c in cmds2)
+        assert rec.is_mounted is False
+        assert rec.mode == ThrallMode.GUARD
+
+    logger.info("PASS: Mounted Thralls compatibility (sync, prompt, guards, dismount) verified.")
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     test_modhttp_and_env_helpers()
@@ -2390,6 +2486,7 @@ async def run_all_tests() -> None:
     await test_songweaver_addon()
     await test_v040_features()
     await test_personal_landmarks_and_task_callbacks()
+    await test_mounted_thralls_compatibility()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 

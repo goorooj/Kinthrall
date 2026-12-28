@@ -281,6 +281,13 @@ def build_system_prompt(
         else "None nearby"
     )
     pose_clause = f" | ActivePose={thrall.active_pose}" if (dd_addon_active and thrall.active_pose) else ""
+    mounted_clause = " | Mounted=On Horseback" if thrall.is_mounted else ""
+    mounted_note = (
+        "You are currently riding a horse alongside the player; stay in FOLLOW mode and do NOT emit "
+        "[MOVE], [USE], [EMOTE], [POSE], [GATHER], or [CRAFT] unless explicitly asked to dismount ([MODE: GUARD]).\n"
+        if thrall.is_mounted
+        else ""
+    )
 
     def _assemble(
         *,
@@ -336,9 +343,10 @@ def build_system_prompt(
             f"You are {thrall.thrall_name}, a living thrall in the Exiled Lands. Stay in character; keep spoken lines vivid and concise.\n"
             f"State: Mode={thrall.mode.value} | Loc={location_label} {thrall.current_pos.format_short()} "
             f"| Travel={travel_status} | Weapon={thrall.equipped_weapon} "
-            f"| Inv={inv_str} | NearbyObjects={objects_str}{pose_clause} "
+            f"| Inv={inv_str} | NearbyObjects={objects_str}{pose_clause}{mounted_clause} "
             f"| Stance={thrall.combat_target} | Time={time_of_day} "
             f"| Players={players_note} | Companions={nearby_str}\n"
+            f"{mounted_note}"
             f"{landmarks_line}"
             f"{recipe_line}"
             "Append applicable action tags at the END of your reply:\n"
