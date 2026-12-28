@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
+from pathlib import Path
 import re
 import sys
 import time
@@ -146,7 +147,7 @@ def build_songweaver_prompt_section(caster_style: Literal["lute", "resonance"]) 
 # Whitelisted, Bounded UE5 Spell Primitives
 # ---------------------------------------------------------------------------
 
-ALLOWED_EFFECT_TYPES: frozenset[str] = frozenset(
+CORE_EFFECT_TYPES: frozenset[str] = frozenset(
     {
         "HEAL",
         "SLEEP",
@@ -163,6 +164,22 @@ ALLOWED_EFFECT_TYPES: frozenset[str] = frozenset(
         "VFX_ONLY",
     }
 )
+
+# Soft-path wire primitives executed by Kinthrall_Songweaver v0.2.0+ (resolved
+# strictly from VANILLA_SORCERY_SPELLS or server-configured songweaver_extra_spells.json).
+DYNAMIC_WIRE_EFFECT_TYPES: frozenset[str] = frozenset(
+    {
+        "APPLY_BUFF_PATH",
+        "SPAWN_ACTOR_PATH",
+        "SPAWN_ITEM_ID",
+    }
+)
+
+AI_EFFECT_TYPES: frozenset[str] = CORE_EFFECT_TYPES | frozenset({"SORCERY", "MOD_SPELL"})
+
+ALLOWED_EFFECT_TYPES: frozenset[str] = AI_EFFECT_TYPES | DYNAMIC_WIRE_EFFECT_TYPES
+
+ALLOWED_EXTRA_SPELL_KINDS: frozenset[str] = DYNAMIC_WIRE_EFFECT_TYPES | frozenset({"VFX_ONLY"})
 
 ALLOWED_TARGETS: frozenset[str] = frozenset(
     {
@@ -267,6 +284,402 @@ ALLOWED_OUTCOME_KINDS: frozenset[str] = frozenset(
 )
 
 
+# ---------------------------------------------------------------------------
+# Vanilla Conan Exiles Sorcery & Dynamic Third-Party Mod Spell Catalogs
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ExtraSpellSpec:
+    """Server-whitelisted vanilla Sorcery or third-party mod spell definition."""
+
+    spell_id: str
+    name: str
+    mod: str
+    description: str
+    kind: Literal["APPLY_BUFF_PATH", "SPAWN_ACTOR_PATH", "SPAWN_ITEM_ID", "VFX_ONLY"]
+    asset_path: str
+    target_filter: str = "ALL"
+    radius_m: float = 14.0
+    magnitude: float = 45.0
+    vfx_key: str = "Sparks"
+    sound_cue: str = "LYRE_MYSTIC"
+    enabled: bool = True
+
+
+def _is_safe_soft_path(path_str: str) -> bool:
+    """Validate that a UE5 soft object/class path is safe for pipe serialization."""
+    s = path_str.strip()
+    if not s.startswith("/Game/") or len(s) > 220:
+        return False
+    if any(bad in s for bad in ("|", ";", "\n", "\r", "..", " ")):
+        return False
+    return True
+
+
+VANILLA_SORCERY_SPELLS: dict[str, ExtraSpellSpec] = {
+    # --- Vanilla Age of Sorcery Spell Actors (auto-despawn via SetLifeSpan) ---
+    "LightningStorm": ExtraSpellSpec(
+        spell_id="LightningStorm",
+        name="Lightning Storm",
+        mod="Vanilla Sorcery",
+        description="roaring overhead lightning storm (storms, thunder, lightning)",
+        kind="SPAWN_ACTOR_PATH",
+        asset_path="/Game/Sorcery/Spells/Lightning_Storm/BP_Spell_Actor_LightningStorm.BP_Spell_Actor_LightningStorm_C",
+        target_filter="ALL",
+        radius_m=18.0,
+        magnitude=35.0,
+        vfx_key="LightningFlash",
+        sound_cue="LYRE_CHAOTIC",
+    ),
+    "CreepingDarkness": ExtraSpellSpec(
+        spell_id="CreepingDarkness",
+        name="Creeping Darkness",
+        mod="Vanilla Sorcery",
+        description="swirling dome of shadow & darkness (black, dark, night, silence)",
+        kind="SPAWN_ACTOR_PATH",
+        asset_path="/Game/Sorcery/Spells/Darkness/BP_Spell_Darkness_Dome.BP_Spell_Darkness_Dome_C",
+        target_filter="ALL",
+        radius_m=18.0,
+        magnitude=45.0,
+        vfx_key="DarkChoir",
+        sound_cue="GHOST_CHOIR",
+    ),
+    "CorruptingFog": ExtraSpellSpec(
+        spell_id="CorruptingFog",
+        name="Corrupting Fog",
+        mod="Vanilla Sorcery",
+        description="dense eerie occult fog bank (smoke, haze, mist, fog)",
+        kind="SPAWN_ACTOR_PATH",
+        asset_path="/Game/Sorcery/Spells/CorruptingFog/BP_Spell_Actor_CorruptingFog.BP_Spell_Actor_CorruptingFog_C",
+        target_filter="ALL",
+        radius_m=16.0,
+        magnitude=35.0,
+        vfx_key="FrostMist",
+        sound_cue="GHOST_CHOIR",
+    ),
+    "WallOfFire": ExtraSpellSpec(
+        spell_id="WallOfFire",
+        name="Wall of Fire",
+        mod="Vanilla Sorcery",
+        description="blazing volcanic lava-flame wall (ring of fire, flames, hell, burning)",
+        kind="SPAWN_ACTOR_PATH",
+        asset_path="/Game/Sorcery/Spells/Elemental_Walls/BP_ElementalWall_Lava_v2.BP_ElementalWall_Lava_v2_C",
+        target_filter="ALL",
+        radius_m=14.0,
+        magnitude=30.0,
+        vfx_key="FireBurst",
+        sound_cue="LYRE_CHAOTIC",
+    ),
+    "IceBridge": ExtraSpellSpec(
+        spell_id="IceBridge",
+        name="Ice Bridge",
+        mod="Vanilla Sorcery",
+        description="crystalline conjured ice bridge span (bridges, ice, crossing, let it go)",
+        kind="SPAWN_ACTOR_PATH",
+        asset_path="/Game/Sorcery/Spells/Elemental_Bridge/BP_ElementalBridge_Span.BP_ElementalBridge_Span_C",
+        target_filter="ALL",
+        radius_m=14.0,
+        magnitude=45.0,
+        vfx_key="FrostMist",
+        sound_cue="LYRE_MYSTIC",
+    ),
+    "SummonWisp": ExtraSpellSpec(
+        spell_id="SummonWisp",
+        name="Wisp Light",
+        mod="Vanilla Sorcery",
+        description="floating glowing wisp orb (sun, starlight, blinding lights, guiding light)",
+        kind="SPAWN_ACTOR_PATH",
+        asset_path="/Game/Sorcery/Spells/Darkness/BP_PlayerLight.BP_PlayerLight_C",
+        target_filter="CASTER",
+        radius_m=12.0,
+        magnitude=60.0,
+        vfx_key="GoldenGlow",
+        sound_cue="HARP_HEAL",
+    ),
+    "MirrorImage": ExtraSpellSpec(
+        spell_id="MirrorImage",
+        name="Mirror Image",
+        mod="Vanilla Sorcery",
+        description="shimmering illusory decoy double (mirror, twin, reflection, double)",
+        kind="SPAWN_ACTOR_PATH",
+        asset_path="/Game/Sorcery/Spells/Mirror_Image/BP_NPC_MirrorImage.BP_NPC_MirrorImage_C",
+        target_filter="CASTER",
+        radius_m=10.0,
+        magnitude=35.0,
+        vfx_key="SmokePuff",
+        sound_cue="LYRE_MYSTIC",
+    ),
+    "MassCull": ExtraSpellSpec(
+        spell_id="MassCull",
+        name="Mass Cull",
+        mod="Vanilla Sorcery",
+        description="sorcerous shockwave shattering nearby rock & trees (rock you, timber, smash)",
+        kind="SPAWN_ACTOR_PATH",
+        asset_path="/Game/Sorcery/Spells/Mass_Cull/BP_Spell_MassCull_Actor.BP_Spell_MassCull_Actor_C",
+        target_filter="ALL",
+        radius_m=16.0,
+        magnitude=15.0,
+        vfx_key="Whirlwind",
+        sound_cue="LYRE_CHAOTIC",
+    ),
+    # --- Vanilla Age of Sorcery & Arcane Buffs ---
+    "Invisibility": ExtraSpellSpec(
+        spell_id="Invisibility",
+        name="Invisibility",
+        mod="Vanilla Sorcery",
+        description="veils caster/allies in Sorcery stealth invisibility (invisible, vanish, fade)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Sorcery/Spells/Invisibility/00_BP_AC_Stealth_Invisibility.00_BP_AC_Stealth_Invisibility_C",
+        target_filter="ALLIES",
+        radius_m=12.0,
+        magnitude=45.0,
+        vfx_key="SmokePuff",
+        sound_cue="LYRE_MYSTIC",
+    ),
+    "SlowFall": ExtraSpellSpec(
+        spell_id="SlowFall",
+        name="Slow Fall",
+        mod="Vanilla Sorcery",
+        description="feather-fall buoyancy for allies (falling, flying, floating, moon)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Sorcery/Spells/Slow_Fall/BP_Buff_Slow_Fall.BP_Buff_Slow_Fall_C",
+        target_filter="ALLIES",
+        radius_m=15.0,
+        magnitude=45.0,
+        vfx_key="Whirlwind",
+        sound_cue="HARP_HEAL",
+    ),
+    "AbyssalWard": ExtraSpellSpec(
+        spell_id="AbyssalWard",
+        name="Abyssal Ward",
+        mod="Vanilla Sorcery",
+        description="protective arcane armor ward on allies (iron, shield, titanium, armor)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Sorcery/Spells/AbyssalWard/BP_AC_Buff_AbyssalWard.BP_AC_Buff_AbyssalWard_C",
+        target_filter="ALLIES",
+        radius_m=14.0,
+        magnitude=60.0,
+        vfx_key="GoldenGlow",
+        sound_cue="LYRE_MYSTIC",
+    ),
+    "DetectResources": ExtraSpellSpec(
+        spell_id="DetectResources",
+        name="Detect Resources",
+        mod="Vanilla Sorcery",
+        description="reveals glowing ore, gold, & crystal veins nearby (gold, diamonds, treasure)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Sorcery/Spells/Detect_Resources/BP_Buff_InstancedDetect_Resources.BP_Buff_InstancedDetect_Resources_C",
+        target_filter="CASTER",
+        radius_m=12.0,
+        magnitude=60.0,
+        vfx_key="GoldenGlow",
+        sound_cue="VOICE_RESONANCE",
+    ),
+    "VoidBinding": ExtraSpellSpec(
+        spell_id="VoidBinding",
+        name="Void Binding",
+        mod="Vanilla Sorcery",
+        description="crippling shadow tendrils snaring hostiles (stop, freeze, bound, chains)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Sorcery/Spells/VoidBinding/BP_AC_Buff_Crippled_VoidBinding.BP_AC_Buff_Crippled_VoidBinding_C",
+        target_filter="HOSTILES",
+        radius_m=15.0,
+        magnitude=30.0,
+        vfx_key="DarkChoir",
+        sound_cue="GHOST_CHOIR",
+    ),
+    "WaterBreathing": ExtraSpellSpec(
+        spell_id="WaterBreathing",
+        name="Water Breathing",
+        mod="Vanilla Sorcery",
+        description="effortless underwater breathing for allies (sea, ocean, river, submarine)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Systems/Buffs/Underwaterbreathing/BP_AC_Buff_Underwaterbreathing.BP_AC_Buff_Underwaterbreathing_C",
+        target_filter="ALLIES",
+        radius_m=14.0,
+        magnitude=90.0,
+        vfx_key="FrostMist",
+        sound_cue="HARP_HEAL",
+    ),
+    "BardicRegen": ExtraSpellSpec(
+        spell_id="BardicRegen",
+        name="Bardic Regeneration",
+        mod="Vanilla Sorcery",
+        description="soothing entertainer health regeneration aura (comfort, lullaby, healing)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Systems/Buffs/HealthRegen/BP_AC_Buff_Entertainer_HealthRegen.BP_AC_Buff_Entertainer_HealthRegen_C",
+        target_filter="ALLIES",
+        radius_m=15.0,
+        magnitude=60.0,
+        vfx_key="GoldenGlow",
+        sound_cue="HARP_HEAL",
+    ),
+    "SlipperyFeet": ExtraSpellSpec(
+        spell_id="SlipperyFeet",
+        name="Slippery Ground",
+        mod="Vanilla Sorcery",
+        description="comical frictionless sliding feet (smooth, slide, slippery, butter)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Systems/Buffs/Slippery/BP_SlipperyBuff.BP_SlipperyBuff_C",
+        target_filter="ALL",
+        radius_m=14.0,
+        magnitude=25.0,
+        vfx_key="FrostMist",
+        sound_cue="LYRE_UPBEAT",
+    ),
+    "FlashBlind": ExtraSpellSpec(
+        spell_id="FlashBlind",
+        name="Dazzling Flash",
+        mod="Vanilla Sorcery",
+        description="blinding burst of dazzling light on foes (blinded by the light, flash)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Systems/Buffs/Damage_Percent/00_BP_AC_Buff_Flashbang_Orb.00_BP_AC_Buff_Flashbang_Orb_C",
+        target_filter="HOSTILES",
+        radius_m=14.0,
+        magnitude=20.0,
+        vfx_key="LightningFlash",
+        sound_cue="LYRE_CHAOTIC",
+    ),
+    "FrostAura": ExtraSpellSpec(
+        spell_id="FrostAura",
+        name="Chilling Frost",
+        mod="Vanilla Sorcery",
+        description="instant bone-chilling frost aura (cold as ice, winter, frozen)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Systems/Buffs/TemperatureBuffs/BP_AC_Buff_ChillingEffect.BP_AC_Buff_ChillingEffect_C",
+        target_filter="ALL",
+        radius_m=14.0,
+        magnitude=40.0,
+        vfx_key="FrostMist",
+        sound_cue="LYRE_MYSTIC",
+    ),
+    "WarmingGlow": ExtraSpellSpec(
+        spell_id="WarmingGlow",
+        name="Warmth of the Hearth",
+        mod="Vanilla Sorcery",
+        description="protective hearth warmth against harsh elements (sunshine, summer, warmth)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Systems/Buffs/TemperatureBuffs/BP_AC_Buff_SafeFromTheElements.BP_AC_Buff_SafeFromTheElements_C",
+        target_filter="ALLIES",
+        radius_m=14.0,
+        magnitude=60.0,
+        vfx_key="FireBurst",
+        sound_cue="HARP_HEAL",
+    ),
+    "EarthquakeShake": ExtraSpellSpec(
+        spell_id="EarthquakeShake",
+        name="Tremor",
+        mod="Vanilla Sorcery",
+        description="ground-shaking tremor camera quake (shake it off, earth move, rumble)",
+        kind="APPLY_BUFF_PATH",
+        asset_path="/Game/Systems/Buffs/MiscBuffs/BP_AC_Buff_QuakeCameraShake.BP_AC_Buff_QuakeCameraShake_C",
+        target_filter="ALL",
+        radius_m=18.0,
+        magnitude=20.0,
+        vfx_key="Whirlwind",
+        sound_cue="LYRE_CHAOTIC",
+    ),
+}
+
+
+def load_extra_spells(path: Path | str | None) -> dict[str, ExtraSpellSpec]:
+    """Load enabled third-party mod spells from ``songweaver_extra_spells.json``.
+
+    Missing or malformed files degrade gracefully to an empty catalog so servers
+    without extra magic mods remain 100% standalone.
+    """
+    if path is None:
+        return {}
+    p = Path(path)
+    if not p.exists():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Failed to parse extra spells catalog %s: %s", p, exc)
+        return {}
+
+    entries = raw.get("spells", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    loaded: dict[str, ExtraSpellSpec] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        if not bool(item.get("enabled", False)):
+            continue
+        sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(item.get("id", "")).strip()).strip("_")
+        if not sid:
+            continue
+        kind = str(item.get("kind", "")).strip().upper()
+        if kind not in ALLOWED_EXTRA_SPELL_KINDS:
+            logger.warning("Skipping extra spell %r: unsupported kind %r", sid, kind)
+            continue
+        asset_path = str(item.get("asset_path", "")).strip()
+        if kind in ("APPLY_BUFF_PATH", "SPAWN_ACTOR_PATH"):
+            if not _is_safe_soft_path(asset_path):
+                logger.warning("Skipping extra spell %r: unsafe asset_path %r", sid, asset_path)
+                continue
+        elif kind == "SPAWN_ITEM_ID":
+            if not asset_path.isdigit() or int(asset_path) <= 0:
+                logger.warning("Skipping extra spell %r: SPAWN_ITEM_ID requires positive numeric asset_path, got %r", sid, asset_path)
+                continue
+        else:
+            asset_path = ""
+
+        tfilt = str(item.get("target_filter", "ALL")).strip().upper()
+        if tfilt not in ALLOWED_TARGETS:
+            tfilt = "ALL"
+
+        vfx = str(item.get("vfx_key", "Sparks")).strip()
+        if vfx not in ALLOWED_VFX_KEYS and not _is_safe_soft_path(vfx):
+            vfx = "Sparks"
+
+        snd = str(item.get("sound_cue", "LYRE_MYSTIC")).strip()
+        if snd.upper() in ALLOWED_SOUNDS:
+            snd = snd.upper()
+        elif not _is_safe_soft_path(snd):
+            snd = "LYRE_MYSTIC"
+
+        try:
+            rad = max(3.0, min(25.0, float(item.get("radius_m", 14.0))))
+            mag = float(item.get("magnitude", 45.0))
+        except (TypeError, ValueError):
+            rad, mag = 14.0, 45.0
+
+        loaded[sid] = ExtraSpellSpec(
+            spell_id=sid,
+            name=str(item.get("name", sid)).strip() or sid,
+            mod=str(item.get("mod", "CustomMod")).strip() or "CustomMod",
+            description=str(item.get("description", sid)).strip()[:140] or sid,
+            kind=kind,  # type: ignore[arg-type]
+            asset_path=asset_path,
+            target_filter=tfilt,
+            radius_m=rad,
+            magnitude=mag,
+            vfx_key=vfx,
+            sound_cue=snd,
+            enabled=True,
+        )
+
+    if loaded:
+        logger.info("Loaded %d enabled Songweaver extra mod spell(s) from %s", len(loaded), p)
+    return loaded
+
+
+def _match_spell_spec(raw: str, catalog: dict[str, ExtraSpellSpec]) -> ExtraSpellSpec | None:
+    """Case- and punctuation-insensitive lookup against a spell catalog (by id or name)."""
+    norm = re.sub(r"[^a-z0-9]+", "", raw.strip().lower())
+    if not norm or not catalog:
+        return None
+    for spec in catalog.values():
+        if re.sub(r"[^a-z0-9]+", "", spec.spell_id.lower()) == norm:
+            return spec
+    for spec in catalog.values():
+        if re.sub(r"[^a-z0-9]+", "", spec.name.lower()) == norm:
+            return spec
+    return None
+
+
 @dataclass(slots=True)
 class SpellEffect:
     """One validated, server-safe UE5 spell primitive emitted to ``Kinthrall_Songweaver``."""
@@ -288,42 +701,137 @@ class SpellEffect:
         allow_items: bool = True,
         allow_keys: bool = True,
         allow_teleport: bool = True,
+        allow_sorcery: bool = True,
         known_locations: Iterable[str] = (),
+        extra_spells: dict[str, ExtraSpellSpec] | None = None,
     ) -> SpellEffect:
         """Enforce hard server-safety bounds and admin toggles on every field."""
+        mod_catalog = extra_spells or {}
         etype = self.effect_type.strip().upper()
         if etype not in ALLOWED_EFFECT_TYPES:
             etype = "VFX_ONLY"
-
-        # Respect server-admin feature toggles cleanly
-        if etype == "SPAWN_ITEM" and not allow_items:
-            etype = "VFX_ONLY"
-        elif etype == "UNLOCK_DOOR" and not allow_keys:
-            etype = "DOOR_TOGGLE"
-        elif etype == "TELEPORT_PARTY" and not allow_teleport:
-            etype = "VFX_ONLY"
-
-        tfilter = self.target_filter.strip().upper()
-        if tfilter not in ALLOWED_TARGETS:
-            tfilter = "NEARBY_DOORS" if etype in ("DOOR_TOGGLE", "UNLOCK_DOOR") else "ALL"
-
-        vfx = self.vfx_key.strip()
-        if vfx not in ALLOWED_VFX_KEYS:
-            vfx = _default_vfx_for(etype)
-
-        sound = self.sound_cue.strip().upper()
-        if sound not in ALLOWED_SOUNDS:
-            sound = "HARP_HEAL" if etype in ("HEAL", "TELEPORT_PARTY") else "LYRE_MYSTIC"
-
-        radius = max(3.0, min(25.0, float(self.radius_m)))
-        if etype in ("SLEEP", "WIND_PUSH", "LIGHTNING", "DOOR_TOGGLE", "UNLOCK_DOOR", "FLAME_LIGHT", "TELEPORT_PARTY"):
-            radius = min(radius, 20.0)
 
         extra = self.extra_param.strip()
         if extra.lower() in ("none", "null", "n/a", "nil"):
             extra = ""
 
-        if etype == "BUFF":
+        # Respect server-admin feature toggles cleanly
+        if etype == "SPAWN_ITEM" and not allow_items:
+            etype = "VFX_ONLY"
+            extra = ""
+        elif etype == "UNLOCK_DOOR" and not allow_keys:
+            etype = "DOOR_TOGGLE"
+            extra = ""
+        elif etype == "TELEPORT_PARTY" and not allow_teleport:
+            etype = "VFX_ONLY"
+            extra = ""
+        elif etype == "SORCERY" and not allow_sorcery:
+            etype = "VFX_ONLY"
+            extra = ""
+
+        tfilter = self.target_filter.strip().upper()
+        if tfilter not in ALLOWED_TARGETS:
+            tfilter = "NEARBY_DOORS" if etype in ("DOOR_TOGGLE", "UNLOCK_DOOR") else "ALL"
+
+        raw_vfx = self.vfx_key.strip()
+        vfx = raw_vfx if raw_vfx in ALLOWED_VFX_KEYS else _default_vfx_for(etype)
+
+        raw_sound = self.sound_cue.strip()
+        sound = (
+            raw_sound.upper()
+            if raw_sound.upper() in ALLOWED_SOUNDS
+            else ("HARP_HEAL" if etype in ("HEAL", "TELEPORT_PARTY") else "LYRE_MYSTIC")
+        )
+
+        radius = max(3.0, min(25.0, float(self.radius_m)))
+        if etype in ("SLEEP", "WIND_PUSH", "LIGHTNING", "DOOR_TOGGLE", "UNLOCK_DOOR", "FLAME_LIGHT", "TELEPORT_PARTY"):
+            radius = min(radius, 20.0)
+
+        # Allow smart resolution if the AI puts a Sorcery or Mod spell ID inside BUFF/SORCERY/MOD_SPELL
+        resolved_spec: ExtraSpellSpec | None = None
+        if etype == "SORCERY":
+            resolved_spec = _match_spell_spec(extra, VANILLA_SORCERY_SPELLS)
+            if resolved_spec is None and mod_catalog:
+                resolved_spec = _match_spell_spec(extra, mod_catalog)
+        elif etype == "MOD_SPELL":
+            resolved_spec = _match_spell_spec(extra, mod_catalog)
+            if resolved_spec is None and allow_sorcery:
+                resolved_spec = _match_spell_spec(extra, VANILLA_SORCERY_SPELLS)
+        elif etype == "BUFF" and extra and _match_case_insensitive(extra, ALLOWED_BUFFS) is None:
+            if allow_sorcery:
+                cand = _match_spell_spec(extra, VANILLA_SORCERY_SPELLS)
+                if cand is not None and cand.kind == "APPLY_BUFF_PATH":
+                    resolved_spec = cand
+            if resolved_spec is None and mod_catalog:
+                cand = _match_spell_spec(extra, mod_catalog)
+                if cand is not None and cand.kind == "APPLY_BUFF_PATH":
+                    resolved_spec = cand
+
+        if etype in ("SORCERY", "MOD_SPELL") or resolved_spec is not None:
+            if resolved_spec is None:
+                # Unknown/hallucinated Sorcery or Mod spell -> degrade safely to VFX
+                etype = "VFX_ONLY"
+                extra = ""
+                mag = 50.0
+            else:
+                if resolved_spec.kind == "SPAWN_ITEM_ID" and not allow_items:
+                    etype = "VFX_ONLY"
+                    extra = ""
+                    mag = 50.0
+                else:
+                    etype = resolved_spec.kind
+                    extra = resolved_spec.asset_path
+                    tfilter = (
+                        tfilter
+                        if (etype == "APPLY_BUFF_PATH" and tfilter in ("CASTER", "ALLIES", "HOSTILES", "ALL"))
+                        else resolved_spec.target_filter
+                    )
+                    radius = max(3.0, min(25.0, float(resolved_spec.radius_m)))
+                    if etype == "SPAWN_ACTOR_PATH":
+                        mag = max(10.0, min(90.0, float(resolved_spec.magnitude)))
+                    elif etype == "SPAWN_ITEM_ID":
+                        mag = max(1.0, min(3.0, round(float(resolved_spec.magnitude))))
+                        radius = min(radius, 6.0)
+                    elif etype == "APPLY_BUFF_PATH":
+                        mag = max(10.0, min(120.0, float(resolved_spec.magnitude)))
+                    else:
+                        mag = 50.0
+                    # Use catalog's custom soft-path VFX/sound if configured, else keep valid AI choice or catalog default
+                    if _is_safe_soft_path(resolved_spec.vfx_key):
+                        vfx = resolved_spec.vfx_key
+                    elif raw_vfx not in ALLOWED_VFX_KEYS:
+                        vfx = resolved_spec.vfx_key
+                    if _is_safe_soft_path(resolved_spec.sound_cue):
+                        sound = resolved_spec.sound_cue
+                    elif raw_sound.upper() not in ALLOWED_SOUNDS:
+                        sound = resolved_spec.sound_cue
+        elif etype in DYNAMIC_WIRE_EFFECT_TYPES:
+            # Security: raw wire paths are ONLY accepted if explicitly allowlisted in
+            # VANILLA_SORCERY_SPELLS (when enabled) or enabled mod_catalog entries!
+            allowed_specs: list[ExtraSpellSpec] = list(mod_catalog.values())
+            if allow_sorcery:
+                allowed_specs.extend(VANILLA_SORCERY_SPELLS.values())
+            matched_wire = next(
+                (s for s in allowed_specs if s.kind == etype and s.asset_path == extra),
+                None,
+            )
+            if matched_wire is None or (etype == "SPAWN_ITEM_ID" and not allow_items):
+                etype = "VFX_ONLY"
+                extra = ""
+                mag = 50.0
+            else:
+                if etype == "SPAWN_ACTOR_PATH":
+                    mag = max(10.0, min(90.0, float(self.magnitude)))
+                elif etype == "SPAWN_ITEM_ID":
+                    mag = max(1.0, min(3.0, round(float(self.magnitude))))
+                    radius = min(radius, 6.0)
+                else:
+                    mag = max(10.0, min(120.0, float(self.magnitude)))
+                if _is_safe_soft_path(raw_vfx) and raw_vfx == matched_wire.vfx_key:
+                    vfx = raw_vfx
+                if _is_safe_soft_path(raw_sound) and raw_sound == matched_wire.sound_cue:
+                    sound = raw_sound
+        elif etype == "BUFF":
             if extra not in ALLOWED_BUFFS:
                 extra = _match_case_insensitive(extra, ALLOWED_BUFFS) or "Nightvision"
             mag = max(10.0, min(120.0, float(self.magnitude)))  # duration seconds
@@ -447,6 +955,11 @@ def _default_vfx_for(effect_type: str) -> str:
         "SPAWN_ITEM": "SmokePuff",
         "SPAWN_CRITTER": "SmokePuff",
         "TELEPORT_PARTY": "GoldenGlow",
+        "SORCERY": "Sparks",
+        "MOD_SPELL": "Sparks",
+        "APPLY_BUFF_PATH": "GoldenGlow",
+        "SPAWN_ACTOR_PATH": "Sparks",
+        "SPAWN_ITEM_ID": "SmokePuff",
         "VFX_ONLY": "Sparks",
     }.get(effect_type, "Sparks")
 
@@ -483,7 +996,7 @@ _GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "effect_type": {
                         "type": "STRING",
-                        "enum": sorted(ALLOWED_EFFECT_TYPES),
+                        "enum": sorted(AI_EFFECT_TYPES),
                     },
                     "radius_m": {"type": "NUMBER"},
                     "magnitude": {"type": "NUMBER"},
@@ -532,12 +1045,37 @@ def _build_songweaver_prompt(
     allow_items: bool = True,
     allow_keys: bool = True,
     allow_teleport: bool = True,
+    allow_sorcery: bool = True,
+    extra_spells: dict[str, ExtraSpellSpec] | None = None,
 ) -> str:
     allies_str = ", ".join(nearby_allies) or "None"
     objects_str = ", ".join(list(nearby_objects)[:6]) or "None"
     recent_str = ", ".join(recent_songs[-5:]) or "None"
     locs_list = [str(x).strip() for x in known_locations if str(x).strip()]
     locs_str = ", ".join(locs_list) or "None"
+    mod_specs = list((extra_spells or {}).values())
+
+    sorcery_line = ""
+    if allow_sorcery:
+        sorc_items = ", ".join(
+            f"{s.spell_id} ({s.description})" for s in VANILLA_SORCERY_SPELLS.values()
+        )
+        sorcery_line = (
+            "- SORCERY: casts a dramatic real Conan Exiles Sorcery/arcane spell! "
+            "PREFER SORCERY whenever the song's theme matches one of these (put the exact spell name in extra_param): "
+            f"{sorc_items}\n"
+        )
+
+    mod_spells_line = ""
+    if mod_specs:
+        mod_items = ", ".join(
+            f"{s.spell_id} [{s.mod}: {s.description}]" for s in mod_specs[:24]
+        )
+        mod_spells_line = (
+            "- MOD_SPELL: casts a server-installed magic mod spell! "
+            "PREFER MOD_SPELL whenever the song matches one of these (put the exact spell id in extra_param): "
+            f"{mod_items}\n"
+        )
 
     if caster_style == "resonance":
         style_rules = (
@@ -595,6 +1133,8 @@ def _build_songweaver_prompt(
             else ""
         )
         + "- SPAWN_CRITTER: spawns a funny temporary critter; extra_param MUST be one of [Rabbit, Gazelle, HyenaCub, ShalebackHatchling, Imp, Goat]; magnitude = despawn seconds (45-120)\n"
+        + sorcery_line
+        + mod_spells_line
         + (
             "- TELEPORT_PARTY: transports the caster and nearby allies/companions (radius 15m) to a matching Exiled Lands landmark! "
             f"PREFER TELEPORT_PARTY as Effect 1 whenever the song is clearly about a place, river, jungle, sea, volcano, undead, or journey matching one of these exact landmarks: [{locs_str}] "
@@ -723,6 +1263,64 @@ _FALLBACK_TELEPORT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+_FALLBACK_SORCERY_RULES: list[tuple[re.Pattern[str], str, str, str]] = [
+    (
+        re.compile(r"\b(free\s+fall\w*|i\s+believe\s+i\s+can\s+fly|learning\s+to\s+fly|fly\s+me\s+to\s+the\s+moon|feather\s*fall)\b", re.I),
+        "SlowFall",
+        "Airy, weightless chords lift off {caster}'s strings, wrapping the party in buoyant feather-fall magic.",
+        "Boots feel strangely light, as if gravity briefly forgot to hold anyone down.",
+    ),
+    (
+        re.compile(r"\b(paint\s+it\s+black|sound\s+of\s+silence|fade\s+to\s+black|darkness|black\s+hole\s+sun)\b", re.I),
+        "CreepingDarkness",
+        "{caster}'s minor chords swallow the light as a dome of creeping sorcerous darkness rolls outward.",
+        "Torches dim to pinpricks as cold ink-black shadow curls around everyone's knees.",
+    ),
+    (
+        re.compile(r"\b(invisible|vanish\w*|now\s+you\s+see\s+me|ghost\b|disappear\w*)\b", re.I),
+        "Invisibility",
+        "A shimmering harmonic fades into thin air, veiling {caster} and nearby allies in translucent sorcery.",
+        "Outlines blur like heat-haze until companions look half-woven from pale smoke.",
+    ),
+    (
+        re.compile(r"\b(under\s+the\s+sea|ocean\s+man|yellow\s+submarine|drown\w*|mermaid)\b", re.I),
+        "WaterBreathing",
+        "Bubbling, sea-salt harmonies wash off {caster}'s lute, blessing everyone with effortless water-breathing.",
+        "A cool briny tingle fills everyone's lungs like fresh ocean spray.",
+    ),
+    (
+        re.compile(r"\b(smooth\s+criminal|slippery|slide\b|butter|ice\s+skating)\b", re.I),
+        "SlipperyFeet",
+        "A slick, cheeky riff turns the dirt beneath everyone's boots as frictionless as oiled marble.",
+        "Heels skate wildly sideways with every step as the ground turns absurdly slippery.",
+    ),
+    (
+        re.compile(r"\b(shake\s+it\s+off|earth\s+move|shakin|earthquake|rumble|tremor)\b", re.I),
+        "EarthquakeShake",
+        "{caster} strikes a booming bass chord that sends a genuine tremor rolling through the stone underfoot.",
+        "Pebbles bounce and teeth rattle as the earth shudders beneath everyone's boots.",
+    ),
+    (
+        re.compile(r"\b(gold\s+digger|diamond\w*|treasure|money\b|silver\s+and\s+gold)\b", re.I),
+        "DetectResources",
+        "Metallic chimes ring from {caster}'s strings, making hidden veins of ore and crystal pulse faintly through the rock.",
+        "Faint golden glints shimmer across distant boulders like buried fireflies.",
+    ),
+    (
+        re.compile(r"\b(man\s+in\s+the\s+mirror|double\s+vision|mirror\s+image|reflection)\b", re.I),
+        "MirrorImage",
+        "A twin echo snaps off {caster}'s melody and steps sideways as a shimmering illusory double.",
+        "For a dizzying second there seem to be two of the singer standing shoulder to shoulder.",
+    ),
+    (
+        re.compile(r"\b(bridge\s+over\s+troubled|ice\s+bridge)\b", re.I),
+        "IceBridge",
+        "Crystalline notes freeze mid-air into a gleaming span of conjured sorcerous ice.",
+        "A sharp crack of frost echoes as translucent blue ice crystallizes out of thin air.",
+    ),
+]
+
+
 def _fallback_adjudicate(
     *,
     caster_name: str,
@@ -733,6 +1331,8 @@ def _fallback_adjudicate(
     allow_items: bool = True,
     allow_keys: bool = True,
     allow_teleport: bool = True,
+    allow_sorcery: bool = True,
+    extra_spells: dict[str, ExtraSpellSpec] | None = None,
 ) -> SpellOutcome:
     """Fast, safe offline Songweaver adjudication when the AI provider is unavailable."""
     loc_list = [str(x).strip() for x in known_locations if str(x).strip()]
@@ -753,7 +1353,9 @@ def _fallback_adjudicate(
                         allow_items=allow_items,
                         allow_keys=allow_keys,
                         allow_teleport=allow_teleport,
+                        allow_sorcery=allow_sorcery,
                         known_locations=loc_list,
+                        extra_spells=extra_spells,
                     )
                     return SpellOutcome(
                         caster_name=caster_name,
@@ -766,6 +1368,38 @@ def _fallback_adjudicate(
                             220,
                         ),
                         side_effect_note=f"Stomachs lurch with ozone and sudden wind as everyone lands abruptly at {matched}.",
+                        effects=[eff],
+                        used_fallback=True,
+                    )
+
+    if allow_sorcery and not repeat_fatigue:
+        for pat, sorc_id, narr_tmpl, note in _FALLBACK_SORCERY_RULES:
+            if pat.search(song_query):
+                spec = VANILLA_SORCERY_SPELLS.get(sorc_id)
+                if spec is not None:
+                    eff = SpellEffect(
+                        "SORCERY",
+                        spec.radius_m,
+                        spec.magnitude,
+                        spec.target_filter,
+                        spec.vfx_key,
+                        "VOICE_RESONANCE" if caster_style == "resonance" else spec.sound_cue,
+                        spec.spell_id,
+                    ).clamp_and_validate(
+                        allow_items=allow_items,
+                        allow_keys=allow_keys,
+                        allow_teleport=allow_teleport,
+                        allow_sorcery=allow_sorcery,
+                        known_locations=loc_list,
+                        extra_spells=extra_spells,
+                    )
+                    return SpellOutcome(
+                        caster_name=caster_name,
+                        song_query=song_query,
+                        caster_style=caster_style,
+                        outcome_kind="subtle_resonance" if caster_style == "resonance" else "literal_twist",
+                        narration=_trim_cleanly(narr_tmpl.format(caster=caster_name), 220),
+                        side_effect_note=note,
                         effects=[eff],
                         used_fallback=True,
                     )
@@ -883,6 +1517,9 @@ class SongweaverEngine:
         allow_items: bool = True,
         allow_keys: bool = True,
         allow_teleport: bool = True,
+        allow_sorcery: bool = True,
+        extra_spells_path: Path | str | None = None,
+        extra_spells: dict[str, ExtraSpellSpec] | None = None,
         timeout_sec: float = 20.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -918,6 +1555,15 @@ class SongweaverEngine:
         self.allow_items = allow_items
         self.allow_keys = allow_keys
         self.allow_teleport = allow_teleport
+        self.allow_sorcery = allow_sorcery
+        self.extra_spells_path: Path | None = (
+            Path(extra_spells_path) if extra_spells_path is not None else None
+        )
+        self.extra_spells: dict[str, ExtraSpellSpec] = (
+            dict(extra_spells)
+            if extra_spells is not None
+            else load_extra_spells(self.extra_spells_path)
+        )
 
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(
@@ -934,6 +1580,13 @@ class SongweaverEngine:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    def reload_extra_spells(self) -> int:
+        """Reload enabled third-party mod spells from ``extra_spells_path``."""
+        if self.extra_spells_path is None:
+            return len(self.extra_spells)
+        self.extra_spells = load_extra_spells(self.extra_spells_path)
+        return len(self.extra_spells)
 
     def check_cooldown(self, caster_key: str, *, is_kin: bool) -> float:
         """Return remaining cooldown seconds (0.0 if ready to cast)."""
@@ -998,6 +1651,8 @@ class SongweaverEngine:
                 allow_items=self.allow_items,
                 allow_keys=self.allow_keys,
                 allow_teleport=self.allow_teleport,
+                allow_sorcery=self.allow_sorcery,
+                extra_spells=self.extra_spells,
             )
 
         prompt = _build_songweaver_prompt(
@@ -1014,6 +1669,8 @@ class SongweaverEngine:
             allow_items=self.allow_items,
             allow_keys=self.allow_keys,
             allow_teleport=self.allow_teleport,
+            allow_sorcery=self.allow_sorcery,
+            extra_spells=self.extra_spells,
         )
 
         t0 = time.monotonic()
@@ -1031,7 +1688,9 @@ class SongweaverEngine:
                 allow_items=self.allow_items,
                 allow_keys=self.allow_keys,
                 allow_teleport=self.allow_teleport,
+                allow_sorcery=self.allow_sorcery,
                 known_locations=locs_list,
+                extra_spells=self.extra_spells,
             )
             logger.info(
                 "Songweaver (%s/%s) resolved %r for %s in %.2fs -> %s (%d effect(s): %s)",
@@ -1061,6 +1720,8 @@ class SongweaverEngine:
                 allow_items=self.allow_items,
                 allow_keys=self.allow_keys,
                 allow_teleport=self.allow_teleport,
+                allow_sorcery=self.allow_sorcery,
+                extra_spells=self.extra_spells,
             )
             logger.info(
                 "Songweaver (fallback) resolved %r for %s -> %s (%d effect(s): %s)",
@@ -1154,7 +1815,9 @@ class SongweaverEngine:
         allow_items: bool = True,
         allow_keys: bool = True,
         allow_teleport: bool = True,
+        allow_sorcery: bool = True,
         known_locations: Iterable[str] = (),
+        extra_spells: dict[str, ExtraSpellSpec] | None = None,
     ) -> SpellOutcome:
         raw_kind = str(parsed.get("outcome_kind", "literal_twist")).strip().lower()
         if raw_kind not in ALLOWED_OUTCOME_KINDS:
@@ -1186,7 +1849,9 @@ class SongweaverEngine:
                         allow_items=allow_items,
                         allow_keys=allow_keys,
                         allow_teleport=allow_teleport,
+                        allow_sorcery=allow_sorcery,
                         known_locations=known_locations,
+                        extra_spells=extra_spells,
                     )
                     effects.append(eff)
                 except Exception:
@@ -1214,10 +1879,64 @@ class SongweaverEngine:
 # ---------------------------------------------------------------------------
 
 
+def scan_mod_paks_for_spells(mods_root: Path) -> dict[str, list[str]]:
+    """Scan local Conan Exiles mod ``.pak`` files for candidate ``/Game/Mods/...`` spell & buff paths."""
+    pat = re.compile(
+        rb"Mods/[A-Za-z0-9_]+/[A-Za-z0-9_/]*(?:BP_[A-Za-z0-9_]*(?:Spell|Magic|Buff|Flight|Curse|Aura|Shield|Heal|Fire|Frost|Lightning|Summon|Rune)[A-Za-z0-9_]*)"
+    )
+    results: dict[str, list[str]] = {}
+    if not mods_root.exists():
+        return results
+    for pak in sorted(mods_root.rglob("*.pak")):
+        try:
+            data = pak.read_bytes()
+        except OSError:
+            continue
+        found: set[str] = set()
+        for m in pat.findall(data):
+            raw = m.decode("ascii", errors="ignore").strip("/")
+            # Trim common UE5 reflection suffixes when scanning compressed/packed binary buffers
+            raw = re.split(r"(?:BlueprintType|ArrayProperty|ClassProperty|Default__|Engine)", raw, maxsplit=1)[0]
+            if "/" not in raw or len(raw) > 160:
+                continue
+            bp_name = raw.rsplit("/", 1)[-1]
+            if not bp_name.startswith("BP_") or len(bp_name) < 6:
+                continue
+            found.add(f"/Game/{raw}.{bp_name}_C")
+        if found:
+            results[str(pak.name)] = sorted(found)
+    return results
+
+
 async def _cli_main(argv: list[str]) -> int:
     from config import BridgeConfig
 
     cfg = BridgeConfig.from_env()
+
+    if len(argv) >= 2 and argv[1] == "--list-spells":
+        extra = load_extra_spells(cfg.songweaver_extra_spells_path)
+        print(f"=== Vanilla Conan Sorcery Spells ({len(VANILLA_SORCERY_SPELLS)}, enabled={cfg.songweaver_allow_sorcery}) ===")
+        for s in VANILLA_SORCERY_SPELLS.values():
+            print(f"  - {s.spell_id:18s} [{s.kind:16s}] {s.asset_path}")
+        print(f"\n=== Extra Mod Spells from {cfg.songweaver_extra_spells_path} ({len(extra)} enabled) ===")
+        for s in extra.values():
+            print(f"  - {s.spell_id:18s} [{s.mod}] [{s.kind:16s}] {s.asset_path}")
+        return 0
+
+    if len(argv) >= 3 and argv[1] == "--scan-mods":
+        root = Path(argv[2])
+        found = scan_mod_paks_for_spells(root)
+        if not found:
+            print(f"No candidate spell/buff paths found under {root}")
+            return 0
+        for pak_name, paths in found.items():
+            print(f"\n[{pak_name}] ({len(paths)} candidate(s))")
+            for p in paths[:25]:
+                print(f"  {p}")
+            if len(paths) > 25:
+                print(f"  ... (+{len(paths) - 25} more)")
+        return 0
+
     engine = SongweaverEngine(
         provider=cfg.songweaver_provider,
         api_url=cfg.songweaver_api_url,
@@ -1225,6 +1944,11 @@ async def _cli_main(argv: list[str]) -> int:
         model=cfg.songweaver_model or cfg.gemini_model,
         player_cooldown_sec=0.0,
         kin_cooldown_sec=0.0,
+        allow_items=cfg.songweaver_allow_items,
+        allow_keys=cfg.songweaver_allow_keys,
+        allow_teleport=cfg.songweaver_allow_teleport,
+        allow_sorcery=cfg.songweaver_allow_sorcery,
+        extra_spells_path=cfg.songweaver_extra_spells_path,
     )
     try:
         songs = [" ".join(argv[1:]).strip()] if len(argv) > 1 else []

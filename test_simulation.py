@@ -1897,7 +1897,190 @@ async def test_songweaver_addon() -> None:
             finally:
                 await or_eng.aclose()
 
-            logger.info("PASS: Songweaver addon (OpenRouter + Gemini, SPAWN_ITEM, UNLOCK_DOOR, TELEPORT_PARTY, inventory gating, !sing broadcast, Kin [SING], repeat fatigue, fallback) verified.")
+            # 9. Vanilla Conan Sorcery spells + Dynamic songweaver_extra_spells.json + Security Allowlist
+            from songweaver import VANILLA_SORCERY_SPELLS, load_extra_spells
+
+            assert len(VANILLA_SORCERY_SPELLS) >= 20
+            # Vanilla Sorcery: SlowFall (buff) & WallOfFire (actor) resolve to safe soft-path wire primitives
+            e_sf = SpellEffect("SORCERY", 15.0, 999.0, "ALLIES", "Whirlwind", "HARP_HEAL", "SlowFall").clamp_and_validate()
+            assert e_sf.effect_type == "APPLY_BUFF_PATH"
+            assert e_sf.extra_param.endswith("/BP_Buff_Slow_Fall.BP_Buff_Slow_Fall_C")
+            assert e_sf.magnitude <= 120.0
+
+            e_wf = SpellEffect("SORCERY", 14.0, 999.0, "ALL", "FireBurst", "LYRE_CHAOTIC", "WallOfFire").clamp_and_validate()
+            assert e_wf.effect_type == "SPAWN_ACTOR_PATH"
+            assert e_wf.extra_param.endswith("/BP_ElementalWall_Lava_v2.BP_ElementalWall_Lava_v2_C")
+            assert e_wf.magnitude <= 90.0
+
+            # Toggle SONGWEAVER_ALLOW_SORCERY=false degrades SORCERY cleanly to VFX_ONLY
+            e_off = SpellEffect("SORCERY", 14.0, 45.0, "ALL", "FireBurst", "LYRE_CHAOTIC", "WallOfFire").clamp_and_validate(allow_sorcery=False)
+            assert e_off.effect_type == "VFX_ONLY" and e_off.extra_param == ""
+
+            # Security: raw un-whitelisted APPLY_BUFF_PATH / SPAWN_ACTOR_PATH / SPAWN_ITEM_ID from AI MUST be rejected!
+            for bad_eff in (
+                SpellEffect("SPAWN_ACTOR_PATH", 10.0, 60.0, "ALL", "Sparks", "LYRE_MYSTIC", "/Game/Evil/Boss.Boss_C"),
+                SpellEffect("APPLY_BUFF_PATH", 10.0, 60.0, "ALL", "Sparks", "LYRE_MYSTIC", "/Game/Evil/KillAll.KillAll_C"),
+                SpellEffect("SPAWN_ITEM_ID", 6.0, 3.0, "CASTER", "SmokePuff", "LYRE_MYSTIC", "999999"),
+            ):
+                clamped = bad_eff.clamp_and_validate()
+                assert clamped.effect_type == "VFX_ONLY" and clamped.extra_param == ""
+
+            # Load custom songweaver_extra_spells.json (enabled vs disabled vs unsafe path)
+            extra_json = tmp_path / "songweaver_extra_spells.json"
+            extra_json.write_text(
+                json.dumps(
+                    {
+                        "spells": [
+                            {
+                                "id": "mod_flight",
+                                "name": "Arcane Flight",
+                                "mod": "ShimasCompendium",
+                                "description": "Grants magical flight",
+                                "kind": "APPLY_BUFF_PATH",
+                                "asset_path": "/Game/Mods/ShimasCompendium/Systems/Buffs/BP_AC_Flight_T1.BP_AC_Flight_T1_C",
+                                "target_filter": "ALLIES",
+                                "radius_m": 12.0,
+                                "magnitude": 30.0,
+                                "vfx_key": "/Game/Mods/ShimasCompendium/FX/P_Flight.P_Flight",
+                                "sound_cue": "LYRE_MYSTIC",
+                                "enabled": True,
+                            },
+                            {
+                                "id": "mod_scroll",
+                                "name": "Scroll of Starfire",
+                                "mod": "ArcaneMod",
+                                "description": "Conjures a Starfire Scroll",
+                                "kind": "SPAWN_ITEM_ID",
+                                "asset_path": "912345",
+                                "target_filter": "CASTER",
+                                "radius_m": 5.0,
+                                "magnitude": 2.0,
+                                "vfx_key": "FireBurst",
+                                "sound_cue": "LYRE_CHAOTIC",
+                                "enabled": True,
+                            },
+                            {
+                                "id": "disabled_spell",
+                                "kind": "SPAWN_ITEM_ID",
+                                "asset_path": "912346",
+                                "enabled": False,
+                            },
+                            {
+                                "id": "unsafe_path_spell",
+                                "kind": "SPAWN_ACTOR_PATH",
+                                "asset_path": "/Game/Bad|Inject/../../Hack",
+                                "enabled": True,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_extra = load_extra_spells(extra_json)
+            assert set(loaded_extra.keys()) == {"mod_flight", "mod_scroll"}
+
+            def _mod_spell_handler(request: httpx.Request) -> httpx.Response:
+                req_text = request.content.decode("utf-8")
+                assert "MOD_SPELL:" in req_text and "mod_flight" in req_text
+                assert "SORCERY:" in req_text and "SlowFall" in req_text
+                payload = {
+                    "outcome_kind": "true",
+                    "narration": "Wings of shimmering wind lift the party while a scroll of starfire drops from a spark.",
+                    "side_effect_note": "Feathers of blue static drift upward off everyone's shoulders.",
+                    "effects": [
+                        {
+                            "effect_type": "MOD_SPELL",
+                            "radius_m": 12.0,
+                            "magnitude": 30.0,
+                            "target_filter": "ALLIES",
+                            "vfx_key": "Whirlwind",
+                            "sound_cue": "LYRE_MYSTIC",
+                            "extra_param": "mod_flight",
+                        },
+                        {
+                            "effect_type": "MOD_SPELL",
+                            "radius_m": 5.0,
+                            "magnitude": 2.0,
+                            "target_filter": "CASTER",
+                            "vfx_key": "FireBurst",
+                            "sound_cue": "LYRE_CHAOTIC",
+                            "extra_param": "mod_scroll",
+                        },
+                        {
+                            "effect_type": "SORCERY",
+                            "radius_m": 15.0,
+                            "magnitude": 45.0,
+                            "target_filter": "ALLIES",
+                            "vfx_key": "DarkChoir",
+                            "sound_cue": "GHOST_CHOIR",
+                            "extra_param": "CreepingDarkness",
+                        },
+                    ],
+                }
+                return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
+
+            mod_eng = SongweaverEngine(
+                provider="openrouter",
+                api_key="sk-or-test-key",
+                model="openrouter/free",
+                player_cooldown_sec=0.0,
+                extra_spells_path=extra_json,
+                transport=httpx.MockTransport(_mod_spell_handler),
+            )
+            try:
+                ms_res = await mod_eng.adjudicate_song(
+                    caster_key="player:silas",
+                    caster_name="Silas",
+                    song_query="Learning to Fly",
+                )
+                assert len(ms_res.effects) == 3
+                assert ms_res.effects[0].effect_type == "APPLY_BUFF_PATH"
+                assert ms_res.effects[0].extra_param == "/Game/Mods/ShimasCompendium/Systems/Buffs/BP_AC_Flight_T1.BP_AC_Flight_T1_C"
+                assert ms_res.effects[0].vfx_key == "/Game/Mods/ShimasCompendium/FX/P_Flight.P_Flight"
+                assert ms_res.effects[1].effect_type == "SPAWN_ITEM_ID"
+                assert ms_res.effects[1].extra_param == "912345"
+                assert ms_res.effects[1].magnitude == 2.0
+                assert ms_res.effects[2].effect_type == "SPAWN_ACTOR_PATH"
+                assert ms_res.effects[2].extra_param.endswith("/BP_Spell_Darkness_Dome.BP_Spell_Darkness_Dome_C")
+                # Verify 17-field UE5 pipe serialization stays intact with soft paths!
+                from models import OutboxCommand
+
+                cmd_ms = OutboxCommand(
+                    command_type="CAST_SPELL",
+                    thrall_id="T_Charlene",
+                    payload={
+                        "caster_type": "PLAYER",
+                        "caster_name": "Silas",
+                        "effect_type": ms_res.effects[0].effect_type,
+                        "radius_m": ms_res.effects[0].radius_m,
+                        "magnitude": ms_res.effects[0].magnitude,
+                        "target_filter": ms_res.effects[0].target_filter,
+                        "vfx_key": ms_res.effects[0].vfx_key,
+                        "sound_cue": ms_res.effects[0].sound_cue,
+                        "extra_param": ms_res.effects[0].extra_param,
+                        "pos": {"x": 1000.0, "y": 2000.0, "z": 0.0},
+                        "dest_pos": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    },
+                )
+                ms_line = format_command_as_line(cmd_ms)
+                assert len(ms_line.split("|")) == 17 and "||" not in ms_line
+            finally:
+                await mod_eng.aclose()
+
+            # Offline fallback also maps Sorcery songs when allow_sorcery=True
+            fb_sorc_eng = SongweaverEngine(api_key="", player_cooldown_sec=0.0, allow_sorcery=True)
+            try:
+                fb_fly = await fb_sorc_eng.adjudicate_song(
+                    caster_key="player:silas",
+                    caster_name="Silas",
+                    song_query="Free Fallin'",
+                )
+                assert fb_fly.effects[0].effect_type == "APPLY_BUFF_PATH"
+                assert fb_fly.effects[0].extra_param.endswith("/BP_Buff_Slow_Fall.BP_Buff_Slow_Fall_C")
+            finally:
+                await fb_sorc_eng.aclose()
+
+            logger.info("PASS: Songweaver addon (OpenRouter + Gemini, Sorcery + Dynamic Mod Spells + Security Allowlist, SPAWN_ITEM, UNLOCK_DOOR, TELEPORT_PARTY, inventory gating, !sing broadcast, Kin [SING], repeat fatigue, fallback) verified.")
         finally:
             await songweaver.aclose()
             await kindroid.aclose()

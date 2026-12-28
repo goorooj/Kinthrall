@@ -75,6 +75,8 @@ class BridgeConfig:
     songweaver_allow_items: bool = True
     songweaver_allow_keys: bool = True
     songweaver_allow_teleport: bool = True
+    songweaver_allow_sorcery: bool = True
+    songweaver_extra_spells_path: Path = Path("./songweaver_extra_spells.json")
 
     @classmethod
     def from_env(
@@ -105,6 +107,18 @@ class BridgeConfig:
             locations_path = p_loc if p_loc.is_absolute() else (data_dir / p_loc).resolve()
         else:
             locations_path = get_bundled_file("locations.json")
+
+        raw_extra_spells = os.getenv("SONGWEAVER_EXTRA_SPELLS_PATH", "").strip()
+        if raw_extra_spells:
+            p_esp = Path(raw_extra_spells)
+            songweaver_extra_spells_path = (
+                p_esp if p_esp.is_absolute() else (data_dir / p_esp).resolve()
+            )
+        else:
+            local_esp = (data_dir / "songweaver_extra_spells.json").resolve()
+            songweaver_extra_spells_path = (
+                local_esp if local_esp.exists() else get_bundled_file("songweaver_extra_spells.json")
+            )
 
         return cls(
             kindroid_api_key=os.getenv("KINDROID_API_KEY", "").strip(),
@@ -197,6 +211,11 @@ class BridgeConfig:
             .strip()
             .lower()
             in ("1", "true", "yes", "on"),
+            songweaver_allow_sorcery=os.getenv("SONGWEAVER_ALLOW_SORCERY", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            songweaver_extra_spells_path=songweaver_extra_spells_path,
         )
 
 

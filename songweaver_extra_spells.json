@@ -1,0 +1,70 @@
+{
+  "_readme": [
+    "Optional third-party mod spell catalog for Kinthrall - Songweaver Addon (v0.2.0+).",
+    "Add spells, buffs, summons, or magic items from ANY magic/RP mod installed on your server.",
+    "Zero hard mod dependencies: if a mod is not installed, UE5 safely ignores the soft path.",
+    "Only entries with \"enabled\": true are exposed to the Songweaver AI and allowed on the server.",
+    "Valid \"kind\" values: APPLY_BUFF_PATH, SPAWN_ACTOR_PATH, SPAWN_ITEM_ID, VFX_ONLY.",
+    "Valid \"target_filter\" values: CASTER, ALLIES, HOSTILES, ALL.",
+    "Run: python songweaver.py --list-spells   to verify loaded spells.",
+    "Run: python songweaver.py --scan-mods \"C:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\440900\"   to discover mod buff/spell paths."
+  ],
+  "spells": [
+    {
+      "id": "mod_example_flight",
+      "name": "Arcane Flight",
+      "mod": "ShimasCompendium",
+      "description": "Grants brief magical flight when singing about flying, soaring, wings, or levitation",
+      "kind": "APPLY_BUFF_PATH",
+      "asset_path": "/Game/Mods/ShimasCompendium/Systems/Buffs/BP_AC_Flight_T1.BP_AC_Flight_T1_C",
+      "target_filter": "ALLIES",
+      "radius_m": 12.0,
+      "magnitude": 30.0,
+      "vfx_key": "Whirlwind",
+      "sound_cue": "LYRE_MYSTIC",
+      "enabled": false
+    },
+    {
+      "id": "mod_example_weather_ward",
+      "name": "Ward of the Elements",
+      "mod": "ShimasCompendium",
+      "description": "Shields allies against harsh storms and weather when singing about shelter or calm skies",
+      "kind": "APPLY_BUFF_PATH",
+      "asset_path": "/Game/Mods/ShimasCompendium/Systems/Buffs/BP_AC__ResistWeather_T1.BP_AC__ResistWeather_T1_C",
+      "target_filter": "ALLIES",
+      "radius_m": 14.0,
+      "magnitude": 60.0,
+      "vfx_key": "GoldenGlow",
+      "sound_cue": "HARP_HEAL",
+      "enabled": false
+    },
+    {
+      "id": "mod_example_spell_scroll",
+      "name": "Conjured Mod Scroll (Template)",
+      "mod": "YourMagicMod",
+      "description": "Example SPAWN_ITEM_ID entry: replace asset_path with a numeric ItemTable ID from your magic mod",
+      "kind": "SPAWN_ITEM_ID",
+      "asset_path": "900001",
+      "target_filter": "CASTER",
+      "radius_m": 6.0,
+      "magnitude": 1.0,
+      "vfx_key": "SmokePuff",
+      "sound_cue": "LYRE_MYSTIC",
+      "enabled": false
+    },
+    {
+      "id": "mod_example_summon_actor",
+      "name": "Conjured Mod Spell Actor (Template)",
+      "mod": "YourMagicMod",
+      "description": "Example SPAWN_ACTOR_PATH entry: spawns a temporary mod spell actor (auto-despawns after magnitude seconds)",
+      "kind": "SPAWN_ACTOR_PATH",
+      "asset_path": "/Game/Mods/YourMagicMod/Spells/BP_YourSpellActor.BP_YourSpellActor_C",
+      "target_filter": "ALL",
+      "radius_m": 14.0,
+      "magnitude": 30.0,
+      "vfx_key": "Sparks",
+      "sound_cue": "LYRE_CHAOTIC",
+      "enabled": false
+    }
+  ]
+}

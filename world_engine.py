@@ -117,6 +117,8 @@ class WorldEngine:
             allow_items=config.songweaver_allow_items,
             allow_keys=config.songweaver_allow_keys,
             allow_teleport=config.songweaver_allow_teleport,
+            allow_sorcery=config.songweaver_allow_sorcery,
+            extra_spells_path=config.songweaver_extra_spells_path,
         )
         self._recent_player_sings: dict[tuple[str, str], float] = {}
         self._recent_landmark_cmds: dict[tuple[str, str], float] = {}
