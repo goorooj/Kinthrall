@@ -611,7 +611,7 @@ async def test_dedup_relative_move_and_client_local_mode() -> None:
     wander_res = resolve_relative_move("WANDER", origin)
     assert wander_res is not None
     dist = origin.distance_2d(wander_res[1])
-    assert 790.0 <= dist <= 1810.0
+    assert 440.0 <= dist <= 1110.0
 
     with tempfile.TemporaryDirectory(prefix="conan_kin_v2_") as tmp_dir:
         tmp = Path(tmp_dir)

@@ -137,11 +137,12 @@ def resolve_relative_move(
     upper = re.sub(r"\s+", " ", cleaned.upper())
     first_word = upper.split(" ", 1)[0]
 
-    # 1. Wander / patrol / roam nearby (8m - 18m in a random horizontal direction)
+    # 1. Wander / patrol / roam nearby (4.5m - 11m in a random horizontal direction;
+    # kept compact so indoor wandering stays on the same room/floor instead of overshooting walls)
     if upper in _WANDER_KEYWORDS or first_word in {"WANDER", "PATROL", "ROAM", "NEARBY"}:
         r = rng or random
         angle = r.uniform(0.0, 2.0 * math.pi)
-        dist_units = r.uniform(800.0, 1800.0)
+        dist_units = r.uniform(450.0, 1100.0)
         dest = Position(
             x=round(current_pos.x + math.cos(angle) * dist_units, 2),
             y=round(current_pos.y + math.sin(angle) * dist_units, 2),
