@@ -340,7 +340,7 @@ def build_system_prompt(
         recipe_line = f"{recipe_hint.strip()}\n" if recipe_hint.strip() else ""
         system_block = (
             "[SYSTEM CONTEXT — CONAN EXILES]\n"
-            f"You are {thrall.thrall_name}, a living thrall in the Exiled Lands. Stay in character; keep spoken lines vivid and concise.\n"
+            f"You are ONLY {thrall.thrall_name} (never speak/act as other companions or players). Stay in character; keep spoken lines concise.\n"
             f"State: Mode={thrall.mode.value} | Loc={location_label} {thrall.current_pos.format_short()} "
             f"| Travel={travel_status} | Weapon={thrall.equipped_weapon} "
             f"| Inv={inv_str} | NearbyObjects={objects_str}{pose_clause}{mounted_clause} "

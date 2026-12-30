@@ -2672,6 +2672,109 @@ async def test_mounted_thralls_compatibility() -> None:
     logger.info("PASS: Mounted Thralls compatibility (sync, prompt, guards, dismount) verified.")
 
 
+async def test_client_local_per_owner_serialization() -> None:
+    """Verify two CLIENT_LOCAL Kins sharing one owner never overlap on AC_KindroidPlayer."""
+    with tempfile.TemporaryDirectory(prefix="conan_kin_local_ser_") as tmpdir:
+        tmp = Path(tmpdir)
+        cfg = BridgeConfig(
+            kindroid_api_key="kn_test",
+            ipc_dir=tmp / "ipc",
+            registry_path=tmp / "kin_registry.json",
+            key_vault_path=tmp / "player_api_keys.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            log_dir=tmp / "logs",
+            http_bridge_enabled=False,
+        )
+        registry = KinRegistry(cfg.registry_path)
+        locations = LocationDirectory(cfg.locations_path)
+        ipc = IPCBridge(cfg.ipc_dir)
+        kindroid = MockKindroidClient(lambda _k, _m, _n: "unused")
+        fake_now = [1_800_000_000.0]
+        engine = WorldEngine(
+            cfg,
+            registry,
+            locations,
+            kindroid,
+            ipc,
+            clock=lambda: fake_now[0],
+        )
+        try:
+            # Register two CLIENT_LOCAL Kins owned by the same player (Krogan & Ylva)
+            for tid, name, kid, x in (
+                ("thrall_krogan", "Krogan", "kin_krogan_1", 28006.0),
+                ("thrall_ylva", "Ylva", "kin_ylva_2", 28375.0),
+            ):
+                await engine.handle_event(
+                    InboxEvent(
+                        event_type="KIN_REGISTER",
+                        thrall_id=tid,
+                        payload={
+                            "thrall_name": name,
+                            "kin_id": kid,
+                            "owner_steam_id": "wyldcat#06087",
+                            "key_mode": "CLIENT_LOCAL",
+                            "mode": "GUARD",
+                            "current_pos": {"x": x, "y": 7628.0, "z": -1830.0},
+                            "nearby_players_count": 1,
+                        },
+                    )
+                )
+            await ipc.drain_outbox()
+
+            # Both Kins hear PLAYER_CHAT in the same moment
+            for tid in ("thrall_krogan", "thrall_ylva"):
+                await engine.handle_event(
+                    InboxEvent(
+                        event_type="PLAYER_CHAT",
+                        thrall_id=tid,
+                        payload={
+                            "player_name": "Daddy",
+                            "message": "Report in, both of you.",
+                        },
+                    )
+                )
+            await engine.drain_prompts()
+
+            # Only ONE CLIENT_KINDROID_REQUEST (Krogan) may be emitted while Ylva waits in queue
+            batch1 = await ipc.drain_outbox()
+            req1 = [c for c in batch1 if c.command_type == "CLIENT_KINDROID_REQUEST"]
+            assert len(req1) == 1, f"Expected 1 serialized CLIENT_KINDROID_REQUEST, got {len(req1)}"
+            assert req1[0].thrall_id == "thrall_krogan"
+            assert "You are ONLY Krogan" in req1[0].payload["prompt"]
+
+            # Krogan replies -> Krogan's LOCAL_CHAT is emitted AND Ylva's queued request dispatches next
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="CLIENT_KINDROID_REPLY",
+                    thrall_id="thrall_krogan",
+                    payload={"reply": '[CHAT: "I am Krogan, ready at the Wheel."] [TARGET: Hostile]'},
+                )
+            )
+            batch2 = await ipc.drain_outbox()
+            chat_krogan = [c for c in batch2 if c.command_type == "LOCAL_CHAT"]
+            assert len(chat_krogan) == 1 and chat_krogan[0].thrall_id == "thrall_krogan"
+            assert chat_krogan[0].payload["thrall_name"] == "Krogan"
+
+            req2 = [c for c in batch2 if c.command_type == "CLIENT_KINDROID_REQUEST"]
+            assert len(req2) == 1, f"Expected Ylva's queued request to dispatch next, got {len(req2)}"
+            assert req2[0].thrall_id == "thrall_ylva"
+            assert "You are ONLY Ylva" in req2[0].payload["prompt"]
+
+            # Timeout recovery: if Ylva's HTTP call fails/times out on client, >90s flushes next queued item
+            await engine.drain_prompts()  # enqueues Krogan->Ylva kin_chat into _client_local_queue
+            assert "wyldcat#06087" in engine._client_local_in_flight
+            fake_now[0] += 95.0
+            flushed = await engine.flush_timed_out_client_local_requests()
+            assert flushed == 1
+            batch3 = await ipc.drain_outbox()
+            req3 = [c for c in batch3 if c.command_type == "CLIENT_KINDROID_REQUEST"]
+            assert len(req3) == 1 and req3[0].thrall_id == "thrall_ylva"
+        finally:
+            await kindroid.aclose()
+
+    logger.info("PASS: Per-owner CLIENT_LOCAL request serialization and timeout recovery verified.")
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     test_modhttp_and_env_helpers()
@@ -2686,6 +2789,7 @@ async def run_all_tests() -> None:
     await test_v040_features()
     await test_personal_landmarks_and_task_callbacks()
     await test_mounted_thralls_compatibility()
+    await test_client_local_per_owner_serialization()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 

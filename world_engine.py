@@ -124,6 +124,13 @@ class WorldEngine:
         self._recent_landmark_cmds: dict[tuple[str, str], float] = {}
         self._pending_gather_after_move: dict[str, tuple[str, str]] = {}
         self._last_task_callback_ts: dict[str, float] = {}
+        # Serialize CLIENT_LOCAL Kindroid requests per owner so UE5's single-slot
+        # AC_KindroidPlayer.PendingLocalThrallID can never be overwritten mid-flight
+        # and swap replies between two local-only Kins (e.g. Krogan & Ylva).
+        self._client_local_in_flight: dict[str, tuple[str, float]] = {}
+        self._client_local_queue: dict[str, list[tuple[OutboxCommand, str]]] = {}
+        self._client_local_timeout_sec: float = 90.0
+        self._client_local_max_queue: int = 8
         self._stop_event = asyncio.Event()
 
     def _load_persisted_addons(self) -> None:
@@ -284,6 +291,8 @@ class WorldEngine:
         # Client-local privacy mode: API key never leaves the owning player's PC.
         # Send the built prompt to UE5 so the owner's client calls Kindroid directly
         # and returns only the AI reply text via CLIENT_KINDROID_REPLY.
+        # Serialized per owner_steam_id so two local-only Kins never overwrite
+        # AC_KindroidPlayer's PendingLocalThrallID while a request is in flight.
         if thrall.key_mode == KeyHostingMode.CLIENT_LOCAL:
             req_cmd = OutboxCommand(
                 command_type="CLIENT_KINDROID_REQUEST",
@@ -294,15 +303,11 @@ class WorldEngine:
                     "prompt": full_message,
                 },
             )
-            await self.ipc_bridge.write_commands([req_cmd])
-            logger.info(
-                "Delegated %s prompt (merged=%d) to CLIENT_LOCAL owner=%r for %s (thrall_id=%s, kin_id=%s)",
-                job.source,
-                merged_count,
-                thrall.owner_steam_id,
-                thrall.thrall_name,
-                thrall.thrall_id,
-                thrall.kin_id,
+            await self._dispatch_or_queue_client_local(
+                thrall,
+                req_cmd,
+                source=job.source,
+                merged_count=merged_count,
             )
             return None
 
@@ -1500,6 +1505,116 @@ class WorldEngine:
                 source="task_gather_complete",
             )
 
+    @staticmethod
+    def _client_local_owner_key(thrall: ThrallRecord) -> str:
+        return thrall.owner_steam_id.strip() or thrall.thrall_id
+
+    async def _dispatch_or_queue_client_local(
+        self,
+        thrall: ThrallRecord,
+        req_cmd: OutboxCommand,
+        *,
+        source: str,
+        merged_count: int = 1,
+    ) -> bool:
+        """Emit a ``CLIENT_KINDROID_REQUEST`` immediately if the owner is idle, else queue it."""
+        owner_key = self._client_local_owner_key(thrall)
+        now = self._clock()
+
+        active = self._client_local_in_flight.get(owner_key)
+        if active is not None and (now - active[1]) >= self._client_local_timeout_sec:
+            logger.warning(
+                "CLIENT_LOCAL request for thrall_id=%s on owner=%r timed out after %.0fs; releasing slot.",
+                active[0],
+                owner_key,
+                now - active[1],
+            )
+            self._client_local_in_flight.pop(owner_key, None)
+            active = None
+
+        if active is None:
+            self._client_local_in_flight[owner_key] = (thrall.thrall_id, now)
+            await self.ipc_bridge.write_commands([req_cmd])
+            logger.info(
+                "Delegated %s prompt (merged=%d) to CLIENT_LOCAL owner=%r for %s (thrall_id=%s, kin_id=%s)",
+                source,
+                merged_count,
+                thrall.owner_steam_id,
+                thrall.thrall_name,
+                thrall.thrall_id,
+                thrall.kin_id,
+            )
+            return True
+
+        queue = self._client_local_queue.setdefault(owner_key, [])
+        if len(queue) >= self._client_local_max_queue:
+            queue.pop(0)
+        queue.append((req_cmd, source))
+        logger.info(
+            "Queued %s CLIENT_LOCAL prompt for %s (%s) behind in-flight %s on owner=%r (queued=%d)",
+            source,
+            thrall.thrall_name,
+            thrall.thrall_id,
+            active[0],
+            thrall.owner_steam_id,
+            len(queue),
+        )
+        return False
+
+    async def _release_and_flush_client_local(self, owner_key: str) -> bool:
+        """Release *owner_key*'s in-flight CLIENT_LOCAL slot and dispatch the next queued request."""
+        self._client_local_in_flight.pop(owner_key, None)
+        queue = self._client_local_queue.get(owner_key)
+        if not queue:
+            self._client_local_queue.pop(owner_key, None)
+            return False
+
+        now = self._clock()
+        while queue:
+            next_cmd, next_source = queue.pop(0)
+            next_thrall = self.registry.get(next_cmd.thrall_id)
+            if (
+                next_thrall is None
+                or not next_thrall.is_online
+                or next_thrall.key_mode != KeyHostingMode.CLIENT_LOCAL
+            ):
+                continue
+            self._client_local_in_flight[owner_key] = (next_thrall.thrall_id, now)
+            if not queue:
+                self._client_local_queue.pop(owner_key, None)
+            await self.ipc_bridge.write_commands([next_cmd])
+            logger.info(
+                "Dispatched queued %s CLIENT_LOCAL prompt to owner=%r for %s (thrall_id=%s, kin_id=%s, remaining=%d)",
+                next_source,
+                next_thrall.owner_steam_id,
+                next_thrall.thrall_name,
+                next_thrall.thrall_id,
+                next_thrall.kin_id,
+                len(self._client_local_queue.get(owner_key, ())),
+            )
+            return True
+
+        self._client_local_queue.pop(owner_key, None)
+        return False
+
+    async def flush_timed_out_client_local_requests(self) -> int:
+        """Release any stuck CLIENT_LOCAL slots past ``_client_local_timeout_sec`` and flush queues."""
+        now = self._clock()
+        expired = [
+            (owner_key, tid, now - sent_ts)
+            for owner_key, (tid, sent_ts) in list(self._client_local_in_flight.items())
+            if (now - sent_ts) >= self._client_local_timeout_sec
+        ]
+        for owner_key, tid, elapsed in expired:
+            logger.warning(
+                "CLIENT_LOCAL request for thrall_id=%s on owner=%r timed out after %.0fs; flushing next queued request.",
+                tid,
+                owner_key,
+                elapsed,
+            )
+            await self._release_and_flush_client_local(owner_key)
+        return len(expired)
+
     async def _handle_client_kindroid_reply(self, event: InboxEvent) -> None:
         """Process a raw Kindroid reply returned by a CLIENT_LOCAL player's UE5 client."""
         thrall_id = self._resolve_event_thrall_id(event)
@@ -1510,9 +1625,11 @@ class WorldEngine:
             logger.warning("CLIENT_KINDROID_REPLY for unknown thrall_id=%s ignored.", thrall_id)
             return
 
+        owner_key = self._client_local_owner_key(thrall)
         raw_reply = str(event.payload.get("reply", event.payload.get("message", ""))).strip()
         if not raw_reply:
             logger.warning("Empty CLIENT_KINDROID_REPLY for %s (%s) ignored.", thrall.thrall_name, thrall_id)
+            await self._release_and_flush_client_local(owner_key)
             return
 
         # Unwrap JSON-encoded Kindroid responses (matching KindroidClient._extract_reply_text)
@@ -1538,8 +1655,11 @@ class WorldEngine:
             thrall.thrall_name,
             thrall.thrall_id,
         )
-        action = parse_action_response(raw_reply)
-        await self.apply_action_command(thrall, action)
+        try:
+            action = parse_action_response(raw_reply)
+            await self.apply_action_command(thrall, action)
+        finally:
+            await self._release_and_flush_client_local(owner_key)
 
     def _handle_player_presence(self, event: InboxEvent, *, online: bool) -> None:
         """Toggle owner_online on all CLIENT_LOCAL Kins when a player joins or closes the game."""
@@ -1557,6 +1677,8 @@ class WorldEngine:
             self._online_owners.add(owner_id)
         else:
             self._online_owners.discard(owner_id)
+            self._client_local_in_flight.pop(owner_id, None)
+            self._client_local_queue.pop(owner_id, None)
 
         matching = self.registry.find_by_owner(owner_id)
         changed = 0
@@ -3192,6 +3314,7 @@ class WorldEngine:
 
             try:
                 self.step_virtual_travel(self.config.travel_tick_sec)
+                await self.flush_timed_out_client_local_requests()
             except Exception:
                 logger.exception("Error during virtual travel tick")
 
