@@ -323,6 +323,26 @@ class LocationDirectory:
                 best_name = name
         return best_name, best_dist
 
+    def nearest_personal_landmark(
+        self,
+        pos: Position,
+        *,
+        owner_id: str | None = None,
+        max_dist_units: float = 1000.0,
+    ) -> str:
+        """Return the closest personal landmark name within *max_dist_units*, else ``""``."""
+        personal_bucket = self._personal.get(_normalize_owner_id(owner_id), {})
+        if not personal_bucket:
+            return ""
+        best_name = ""
+        best_dist = max_dist_units
+        for name, loc_pos in personal_bucket.items():
+            dist = pos.distance_to(loc_pos)
+            if dist <= best_dist:
+                best_dist = dist
+                best_name = name
+        return best_name
+
     def describe_position(
         self,
         pos: Position,

@@ -2775,6 +2775,186 @@ async def test_client_local_per_owner_serialization() -> None:
     logger.info("PASS: Per-owner CLIENT_LOCAL request serialization and timeout recovery verified.")
 
 
+async def test_spatial_awareness_and_partner_approach() -> None:
+    """Verify 3D companion/floor awareness, [MOVE: Companion], auto-walk partner poses, and '/' delimiter."""
+    from parser import describe_relative_position
+
+    # Unit check compass & elevation helper
+    roof = Position(x=1000.0, y=1000.0, z=600.0)
+    basement = Position(x=1000.0, y=1000.0, z=0.0)
+    beside = Position(x=1200.0, y=1000.0, z=600.0)
+    north_same = Position(x=1000.0, y=0.0, z=600.0)
+    assert "2 floors below you" in describe_relative_position(roof, basement, landmark_label="Basement")
+    assert "at Basement" in describe_relative_position(roof, basement, landmark_label="Basement")
+    assert "2 floors above you" in describe_relative_position(basement, roof)
+    assert "right beside you" in describe_relative_position(roof, beside)
+    assert "10m N, same floor" == describe_relative_position(roof, north_same)
+
+    with tempfile.TemporaryDirectory(prefix="kinthrall_spatial_") as tmp:
+        root = Path(tmp)
+        cfg = BridgeConfig(
+            kindroid_api_key="test_key",
+            ipc_dir=root / "ipc",
+            registry_path=root / "kin_registry.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            player_landmarks_path=root / "player_landmarks.json",
+            log_dir=root / "logs",
+            enabled_addons=("devious_desires",),
+        )
+        registry = KinRegistry(cfg.registry_path)
+        locations = LocationDirectory(
+            cfg.locations_path, player_landmarks_path=cfg.player_landmarks_path
+        )
+        locations.set_personal("owner_1", "Roof", roof)
+        locations.set_personal("owner_1", "Basement", basement)
+        ipc = IPCBridge(cfg.ipc_dir)
+
+        sent_prompts: list[tuple[str, str]] = []
+        reply_queue: list[str] = [
+            # 1. Krogan on Roof tries to hug Ylva in Basement using CLIENT_LOCAL '/' delimiter!
+            '[CHAT: "Come here for a hug, Ylva!"] [PARTNER_POSE: Hug / Ylva]',
+            # 2. Ylva hears cross-floor callout and stays put
+            '[CHAT: "I am down in the basement!"]',
+            # 3. Ylva reacts once Krogan arrives and triggers the chained Hug
+            '[CHAT: "There you are!"]',
+            # 4. Krogan explicitly walks to Ylva via [MOVE: to Ylva]
+            '[CHAT: "On my way!"] [MOVE: to Ylva]',
+        ]
+
+        def mock_reply(kin_id: str, msg: str, _n: int) -> str:
+            sent_prompts.append((kin_id, msg))
+            return reply_queue.pop(0) if reply_queue else '[CHAT: "Okay."]'
+
+        kindroid = MockKindroidClient(mock_reply)
+        fake_now = [1000.0]
+        engine = WorldEngine(cfg, registry, locations, kindroid, ipc, clock=lambda: fake_now[0])
+        try:
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="thrall_krogan",
+                    payload={
+                        "thrall_name": "Krogan",
+                        "kin_id": "kin_krogan_sp",
+                        "owner_steam_id": "owner_1",
+                        "mode": "GUARD",
+                        "current_pos": roof.model_dump(),
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="thrall_ylva",
+                    payload={
+                        "thrall_name": "Ylva",
+                        "kin_id": "kin_ylva_sp",
+                        "owner_steam_id": "owner_1",
+                        "mode": "GUARD",
+                        "current_pos": basement.model_dump(),
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            await ipc.drain_outbox()
+
+            # 1. Player on Roof tells Krogan to hug Ylva -> Krogan sees 3D companion & player position!
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    thrall_id="thrall_krogan",
+                    payload={
+                        "player_name": "Daddy",
+                        "message": "Krogan, go hug Ylva",
+                        "pos": {"x": 1200.0, "y": 1000.0, "z": 600.0},
+                    },
+                )
+            )
+            await engine.drain_prompts(max_cycles=6)
+
+            # Verify Krogan's prompt showed Ylva 2 floors below at Basement and Daddy right beside him
+            krogan_prompt = next(msg for kid, msg in sent_prompts if kid == "kin_krogan_sp")
+            assert "Ylva (~6m/2 floors below you, at Basement)" in krogan_prompt, krogan_prompt
+            assert "Daddy: 2m E, right beside you" in krogan_prompt, krogan_prompt
+
+            # Verify Ylva received a cross-floor callout header instead of same-room "says"
+            ylva_prompt = next(msg for kid, msg in sent_prompts if kid == "kin_ylva_sp")
+            assert "Krogan (~6m/2 floors above you, at Roof) calls out" in ylva_prompt, ylva_prompt
+
+            # Because Krogan (Roof) and Ylva (Basement) are 2 floors apart, Python MUST emit MOVE_TO
+            # instead of immediately failing PLAY_PARTNER_POSE!
+            out1 = await ipc.drain_outbox()
+            assert not any(c.command_type == "PLAY_PARTNER_POSE" for c in out1)
+            move_cmds = [c for c in out1 if c.command_type == "MOVE_TO" and c.thrall_id == "thrall_krogan"]
+            assert len(move_cmds) == 1
+            assert move_cmds[0].payload["location_name"] == "Ylva"
+            assert move_cmds[0].payload["pos"]["z"] == 0.0
+            assert "thrall_krogan" in engine._pending_partner_pose_after_move
+
+            # 2. Simulate Krogan walking downstairs -> STATE_SYNC arrives within 2m on Basement floor!
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="STATE_SYNC",
+                    thrall_id="thrall_krogan",
+                    payload={
+                        "current_pos": {"x": 1150.0, "y": 1000.0, "z": 0.0},
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            out2 = await ipc.drain_outbox()
+            pp_cmds = [c for c in out2 if c.command_type == "PLAY_PARTNER_POSE"]
+            assert len(pp_cmds) == 1, f"Expected chained PLAY_PARTNER_POSE on arrival, got {out2}"
+            assert pp_cmds[0].payload["partner_name"] == "Ylva"
+            assert pp_cmds[0].payload["label"] == "Hug"
+            assert "thrall_krogan" not in engine._pending_partner_pose_after_move
+            await engine.drain_prompts(max_cycles=4)
+            await ipc.drain_outbox()
+
+            # 3. Direct [MOVE: to Ylva] and [MOVE: Daddy] resolution
+            krogan = registry.get("thrall_krogan")
+            ylva = registry.get("thrall_ylva")
+            assert krogan is not None and ylva is not None
+            ylva.current_pos = Position(x=2500.0, y=1000.0, z=0.0)
+            await engine.apply_action_command(krogan, parse_action_response('[MOVE: to Ylva]'))
+            out3 = await ipc.drain_outbox()
+            m_ylva = [c for c in out3 if c.command_type == "MOVE_TO"]
+            assert len(m_ylva) == 1 and m_ylva[0].payload["location_name"] == "Ylva"
+            assert m_ylva[0].payload["pos"]["x"] == 2500.0
+
+            await engine.apply_action_command(krogan, parse_action_response('[MOVE: Daddy]'))
+            out4 = await ipc.drain_outbox()
+            m_daddy = [c for c in out4 if c.command_type == "MOVE_TO"]
+            assert len(m_daddy) == 1 and m_daddy[0].payload["location_name"] == "Daddy"
+            assert m_daddy[0].payload["pos"]["z"] == 600.0
+
+            # 4. Enriched PARTNER_NOT_FOUND includes floor/distance + [MOVE: ...] hint
+            krogan.current_pos = roof.model_copy()
+            ylva.current_pos = basement.model_copy()
+            sent_prompts.clear()
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="POSE_EVENT",
+                    thrall_id="thrall_krogan",
+                    payload={"status": "PARTNER_NOT_FOUND", "label": "Hug", "partner_name": "Ylva"},
+                )
+            )
+            await engine.drain_prompts(max_cycles=2)
+            assert any(
+                "2 floors below you" in msg and "[MOVE: Ylva]" in msg
+                for _, msg in sent_prompts
+            ), sent_prompts
+
+            # 5. '/' delimiter in [EQUIP_ON:] and [UNEQUIP:] for CLIENT_LOCAL prompts
+            assert engine._parse_equip_on_arg("Metal Collar / Ylva", "Daddy") == ("Metal Collar", "Ylva")
+            assert engine._parse_unequip_entries("Chest / Ylva", "Krogan") == [("CHEST", "Ylva")]
+        finally:
+            await kindroid.aclose()
+
+    logger.info("PASS: 3D spatial awareness, [MOVE: Companion], auto-approach partner poses, and '/' delimiter verified.")
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     test_modhttp_and_env_helpers()
@@ -2790,6 +2970,7 @@ async def run_all_tests() -> None:
     await test_personal_landmarks_and_task_callbacks()
     await test_mounted_thralls_compatibility()
     await test_client_local_per_owner_serialization()
+    await test_spatial_awareness_and_partner_approach()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 

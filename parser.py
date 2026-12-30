@@ -118,6 +118,58 @@ _BARE_DIST_RE = re.compile(
     re.IGNORECASE,
 )
 
+_COMPASS_8 = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+# Conan Exiles wall/floor height is ~256-300 UE units (~2.6-3.0m)
+FLOOR_HEIGHT_DIFF_UNITS = 220.0
+
+
+def describe_relative_position(
+    origin: Position,
+    target: Position,
+    *,
+    landmark_label: str = "",
+) -> str:
+    """Describe *target* relative to *origin* with distance, compass bearing, and floor delta.
+
+    Uses Exiled Lands compass conventions: North = -Y, South = +Y, East = +X, West = -X,
+    and 1 meter = 100 UE units (~3m per building floor).
+    """
+    dx = target.x - origin.x
+    dy = target.y - origin.y
+    dz = target.z - origin.z
+    dist_3d_m = origin.distance_to(target) / 100.0
+    dist_2d_m = origin.distance_2d(target) / 100.0
+    abs_dz_m = abs(dz) / 100.0
+
+    compass = ""
+    if dist_2d_m >= 1.5:
+        angle = math.degrees(math.atan2(dx, -dy))
+        compass = _COMPASS_8[int(((angle % 360.0) + 22.5) // 45.0) % 8]
+
+    if abs(dz) >= FLOOR_HEIGHT_DIFF_UNITS:
+        floors = max(1, round(abs_dz_m / 3.0))
+        floor_word = "1 floor" if floors == 1 else f"{floors} floors"
+        vert = "above" if dz > 0 else "below"
+        if dist_2d_m >= 2.0 and compass:
+            desc = f"{dist_3d_m:.0f}m {compass}, ~{abs_dz_m:.0f}m/{floor_word} {vert} you"
+        else:
+            desc = f"~{abs_dz_m:.0f}m/{floor_word} {vert} you"
+    elif dist_3d_m <= 3.5:
+        if compass:
+            desc = f"{max(1, round(dist_3d_m))}m {compass}, right beside you"
+        else:
+            desc = "right beside you"
+    else:
+        if compass:
+            desc = f"{dist_3d_m:.0f}m {compass}, same floor"
+        else:
+            desc = f"{dist_3d_m:.0f}m away, same floor"
+
+    clean_lm = landmark_label.strip()
+    if clean_lm:
+        desc = f"{desc}, at {clean_lm}"
+    return desc
+
 
 def resolve_relative_move(
     move_query: str,
@@ -253,6 +305,7 @@ def build_system_prompt(
     allow_gathering: bool = True,
     allow_crafting: bool = True,
     recipe_hint: str = "",
+    player_rel_info: str = "",
 ) -> str:
     """Build the full message sent to Kindroid with concise in-world system context.
 
@@ -274,12 +327,16 @@ def build_system_prompt(
         if thrall.target_pos is not None
         else "Stationary"
     )
-    players_note = (
-        f"{thrall.nearby_players_count} nearby"
-        + (f" (last spoke: {thrall.last_chat_player_name})" if thrall.last_chat_player_name else "")
-        if thrall.nearby_players_count > 0
-        else "None nearby"
-    )
+    if thrall.nearby_players_count > 0:
+        if thrall.last_chat_player_name and player_rel_info:
+            player_suffix = f" ({thrall.last_chat_player_name}: {player_rel_info})"
+        elif thrall.last_chat_player_name:
+            player_suffix = f" (last spoke: {thrall.last_chat_player_name})"
+        else:
+            player_suffix = ""
+        players_note = f"{thrall.nearby_players_count} nearby{player_suffix}"
+    else:
+        players_note = "None nearby"
     pose_clause = f" | ActivePose={thrall.active_pose}" if (dd_addon_active and thrall.active_pose) else ""
     mounted_clause = " | Mounted=On Horseback" if thrall.is_mounted else ""
     mounted_note = (
@@ -352,7 +409,7 @@ def build_system_prompt(
             "Append applicable action tags at the END of your reply:\n"
             '  [CHAT: "Spoken dialogue for local chat"]\n'
             "  [MODE: AUTONOMOUS | FOLLOW | GUARD]\n"
-            "  [MOVE: WANDER | N/S/E/W/NE/NW/SE/SW 15m | LocationName] (never combine with [MODE: FOLLOW])\n"
+            "  [MOVE: WANDER | N/S/E/W 15m | CompanionName | LocationName] (never combine with [MODE: FOLLOW])\n"
             "  [USE: ObjectName | Stop] (walk to & use NearbyObjects; prefer chairs/beds/devices over sitting on floor)\n"
             "  [EMOTE: Sit|Sleep|Eat|Drink|Dance|Cheer|Wave|Bow|Salute|Kneel|Laugh|Clap|Sulk|Lean|Pray|Kiss|Lounge|Yawn|Stop]\n"
             f"{dd_tags}"

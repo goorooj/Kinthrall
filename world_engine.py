@@ -32,7 +32,13 @@ from models import (
     ThrallMode,
     ThrallRecord,
 )
-from parser import build_system_prompt, parse_action_response, resolve_relative_move
+from parser import (
+    FLOOR_HEIGHT_DIFF_UNITS,
+    build_system_prompt,
+    describe_relative_position,
+    parse_action_response,
+    resolve_relative_move,
+)
 from registry import KinRegistry, LocationDirectory
 from songweaver import (
     SongweaverEngine,
@@ -52,6 +58,19 @@ class PromptJob:
     prompt: str
     source: str = "event"
     enqueued_mono: float = field(default_factory=time.monotonic)
+
+
+@dataclass(slots=True)
+class PendingPartnerPose:
+    """Deferred 2-actor partner pose waiting for the initiating Kin to walk closer."""
+
+    partner_thrall_id: str
+    partner_name: str
+    thrall_montage: str
+    partner_montage: str
+    label: str
+    created_ts: float
+    retries: int = 0
 
 
 def current_time_of_day(now: datetime | None = None) -> str:
@@ -123,6 +142,12 @@ class WorldEngine:
         self._recent_player_sings: dict[tuple[str, str], float] = {}
         self._recent_landmark_cmds: dict[tuple[str, str], float] = {}
         self._pending_gather_after_move: dict[str, tuple[str, str]] = {}
+        self._pending_partner_pose_after_move: dict[str, PendingPartnerPose] = {}
+        self._partner_pose_max_direct_dist: float = 380.0
+        self._partner_pose_arrive_dist: float = 450.0
+        self._pending_partner_pose_timeout_sec: float = 90.0
+        self._player_positions: dict[str, tuple[str, Position, float]] = {}
+        self._player_pos_ttl_sec: float = 300.0
         self._last_task_callback_ts: dict[str, float] = {}
         # Serialize CLIENT_LOCAL Kindroid requests per owner so UE5's single-slot
         # AC_KindroidPlayer.PendingLocalThrallID can never be overwritten mid-flight
@@ -259,10 +284,24 @@ class WorldEngine:
             exclude_kin_id=thrall.kin_id,
             only_online=True,
         )
-        nearby_names = [peer.thrall_name for peer, _ in nearby_pairs]
+        nearby_descriptions = [
+            self._format_companion_spatial(thrall, peer)
+            for peer, _ in nearby_pairs[:6]
+        ]
         loc_desc = self.locations.describe_position(
             thrall.current_pos, owner_id=thrall.owner_steam_id
         )
+        player_rel_info = ""
+        if thrall.last_chat_player_name:
+            recent_player = self._get_recent_player_pos(thrall.last_chat_player_name)
+            if recent_player is not None:
+                _, p_pos = recent_player
+                p_lm = self.locations.nearest_personal_landmark(
+                    p_pos, owner_id=thrall.owner_steam_id
+                )
+                player_rel_info = describe_relative_position(
+                    thrall.current_pos, p_pos, landmark_label=p_lm
+                )
 
         recipe_hint = (
             self.crafting_catalog.build_recipe_hint_for_chat(
@@ -278,7 +317,7 @@ class WorldEngine:
             thrall,
             job.prompt,
             location_label=loc_desc,
-            nearby_kins=nearby_names,
+            nearby_kins=nearby_descriptions,
             known_locations=self.locations.names_for(thrall.owner_steam_id),
             time_of_day=current_time_of_day(),
             dd_addon_active=self.dd_addon_active,
@@ -286,6 +325,7 @@ class WorldEngine:
             allow_gathering=self.config.allow_thrall_gathering,
             allow_crafting=self.config.allow_thrall_crafting,
             recipe_hint=recipe_hint,
+            player_rel_info=player_rel_info,
         )
 
         # Client-local privacy mode: API key never leaves the owning player's PC.
@@ -465,6 +505,7 @@ class WorldEngine:
             self._handle_kin_unregister(event)
         elif etype == "STATE_SYNC":
             self._handle_state_sync(event, now)
+            await self._check_pending_partner_poses_on_sync(event, now)
         elif etype == "PLAYER_PROXIMITY_UPDATE":
             await self._handle_player_proximity_update(event)
         elif etype == "PLAYER_CHAT":
@@ -738,6 +779,7 @@ class WorldEngine:
                     thrall.target_pos = None
                     thrall.target_location_name = None
                     self._pending_gather_after_move.pop(thrall.thrall_id, None)
+                    self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
             except ValueError:
                 pass
         if "is_mounted" in p:
@@ -909,15 +951,22 @@ class WorldEngine:
 
         recipients: list[ThrallRecord] = []
         explicit_id = self._resolve_event_thrall_id(event)
+        player_pos: Position | None = None
+        if isinstance(p.get("pos"), dict):
+            try:
+                player_pos = Position.model_validate(p["pos"])
+                self._record_player_pos(player_name, player_pos, now)
+            except Exception:
+                player_pos = None
+
         if explicit_id:
             target = self.registry.get(explicit_id)
             if target is not None:
                 recipients.append(target)
-        elif isinstance(p.get("pos"), dict):
-            origin = Position.model_validate(p["pos"])
+        elif player_pos is not None:
             radius = float(p.get("radius", self.config.kin_chat_radius_units))
             recipients = [
-                rec for rec, _ in self.registry.find_nearby(origin, radius)
+                rec for rec, _ in self.registry.find_nearby(player_pos, radius)
             ]
         else:
             recipients = [
@@ -1448,6 +1497,11 @@ class WorldEngine:
             thrall.target_location_name = None
             self.registry.save()
 
+            # Fast-path: if [PARTNER_POSE:] triggered an auto-walk to a distant companion, execute it on arrival!
+            if thrall.thrall_id in self._pending_partner_pose_after_move:
+                await self._resolve_pending_partner_pose_on_arrival(thrall, now)
+                return
+
             # Fast-path: if [MOVE: Landmark] + [GATHER: X] were chained in one reply, start gathering immediately!
             queued = self._pending_gather_after_move.pop(thrall.thrall_id, None)
             if queued is not None and self.config.allow_thrall_gathering:
@@ -1725,6 +1779,226 @@ class WorldEngine:
             sorted(self.active_addons),
         )
 
+    def _format_companion_spatial(self, observer: ThrallRecord, peer: ThrallRecord) -> str:
+        """Format a peer Kin with 3D distance, compass bearing, floor delta, and landmark."""
+        lm = self.locations.nearest_personal_landmark(
+            peer.current_pos, owner_id=observer.owner_steam_id
+        )
+        rel = describe_relative_position(
+            observer.current_pos, peer.current_pos, landmark_label=lm
+        )
+        return f"{peer.thrall_name} ({rel})"
+
+    def _record_player_pos(self, player_name: str, pos: Position, now: float) -> None:
+        clean = player_name.strip()
+        if not clean:
+            return
+        self._player_positions[clean.lower()] = (clean, pos.model_copy(), now)
+
+    def _get_recent_player_pos(
+        self, player_name: str, now: float | None = None
+    ) -> tuple[str, Position] | None:
+        clean = player_name.strip().lower()
+        if not clean:
+            return None
+        ts = now if now is not None else self._clock()
+        entry = self._player_positions.get(clean)
+        if entry is not None:
+            disp, pos, seen_ts = entry
+            if (ts - seen_ts) <= self._player_pos_ttl_sec:
+                return disp, pos.model_copy()
+            self._player_positions.pop(clean, None)
+            return None
+        for key, (disp, pos, seen_ts) in list(self._player_positions.items()):
+            if (ts - seen_ts) > self._player_pos_ttl_sec:
+                self._player_positions.pop(key, None)
+                continue
+            if clean in key or key in clean:
+                return disp, pos.model_copy()
+        return None
+
+    @staticmethod
+    def _strip_move_preposition(query: str) -> str:
+        return re.sub(
+            r"^(?:go\s+to|walk\s+to|run\s+to|come\s+to|over\s+to|move\s+to|approach|find|meet|toward|towards|to|hin\s+zu|zu|nach)\s+",
+            "",
+            query.strip(),
+            flags=re.IGNORECASE,
+        ).strip()
+
+    def _find_move_target_entity(
+        self, thrall: ThrallRecord, query: str
+    ) -> tuple[str, Position] | None:
+        """Resolve ``[MOVE: CompanionName]`` or ``[MOVE: PlayerName]`` to live coordinates."""
+        cleaned = self._strip_move_preposition(query)
+        if not cleaned:
+            return None
+        target_kin = self._find_kin_by_name(
+            cleaned,
+            exclude_thrall_id=thrall.thrall_id,
+            exclude_kin_id=thrall.kin_id,
+        )
+        if target_kin is not None:
+            return target_kin.thrall_name, target_kin.current_pos.model_copy()
+        recent_player = self._get_recent_player_pos(cleaned)
+        if recent_player is not None:
+            return recent_player
+        return None
+
+    def _needs_partner_approach(
+        self, thrall: ThrallRecord, partner_pos: Position
+    ) -> bool:
+        return (
+            thrall.current_pos.distance_to(partner_pos) > self._partner_pose_max_direct_dist
+            or abs(thrall.current_pos.z - partner_pos.z) >= FLOOR_HEIGHT_DIFF_UNITS
+        )
+
+    async def _activate_pending_partner_pose(
+        self,
+        thrall: ThrallRecord,
+        partner_kin: ThrallRecord,
+        pending: PendingPartnerPose,
+        now: float,
+    ) -> None:
+        """Emit ``PLAY_PARTNER_POSE`` once the walking Kin has reached *partner_kin*."""
+        self._clear_partner_link(thrall)
+        self._clear_partner_link(partner_kin)
+        thrall.target_pos = None
+        thrall.target_location_name = None
+        thrall.active_pose = f"Partner: {pending.label} ({partner_kin.thrall_name})"
+        thrall.active_partner_id = partner_kin.thrall_id
+        thrall.active_partner_name = partner_kin.thrall_name
+        partner_kin.active_pose = f"Partner: {pending.label} ({thrall.thrall_name})"
+        partner_kin.active_partner_id = thrall.thrall_id
+        partner_kin.active_partner_name = thrall.thrall_name
+        thrall.last_active_ts = now
+        self.registry.save()
+
+        cmd = OutboxCommand(
+            command_type="PLAY_PARTNER_POSE",
+            thrall_id=thrall.thrall_id,
+            payload={
+                "partner_name": partner_kin.thrall_name,
+                "thrall_montage": pending.thrall_montage,
+                "partner_montage": pending.partner_montage,
+                "label": pending.label,
+            },
+        )
+        await self.ipc_bridge.emit_for_thrall(thrall, [cmd])
+        logger.info(
+            "Chained partner pose triggered on proximity/arrival: %s + %s (%r)",
+            thrall.thrall_name,
+            partner_kin.thrall_name,
+            pending.label,
+        )
+        if partner_kin.is_online:
+            self._notify_kin_partner_scene(thrall, partner_kin, pending.label)
+
+    async def _check_pending_partner_poses_on_sync(
+        self, event: InboxEvent, now: float
+    ) -> None:
+        """Fire any deferred partner pose as soon as STATE_SYNC shows the two Kins within range."""
+        if not self._pending_partner_pose_after_move:
+            return
+        moved_id = self._resolve_event_thrall_id(event)
+        if not moved_id:
+            return
+        for initiator_id, pending in list(self._pending_partner_pose_after_move.items()):
+            if (now - pending.created_ts) > self._pending_partner_pose_timeout_sec:
+                self._pending_partner_pose_after_move.pop(initiator_id, None)
+                continue
+            if moved_id not in (initiator_id, pending.partner_thrall_id):
+                continue
+            initiator = self.registry.get(initiator_id)
+            partner_kin = self.registry.get(pending.partner_thrall_id)
+            if (
+                initiator is None
+                or partner_kin is None
+                or not initiator.is_online
+                or not partner_kin.is_online
+                or initiator.nearby_players_count <= 0
+            ):
+                self._pending_partner_pose_after_move.pop(initiator_id, None)
+                continue
+            dist = initiator.current_pos.distance_to(partner_kin.current_pos)
+            dz = abs(initiator.current_pos.z - partner_kin.current_pos.z)
+            if dist <= self._partner_pose_arrive_dist and dz < FLOOR_HEIGHT_DIFF_UNITS:
+                self._pending_partner_pose_after_move.pop(initiator_id, None)
+                await self._activate_pending_partner_pose(initiator, partner_kin, pending, now)
+
+    async def _resolve_pending_partner_pose_on_arrival(
+        self, thrall: ThrallRecord, now: float
+    ) -> None:
+        """Handle ``TASK_EVENT: ARRIVED`` for a Kin that auto-walked toward a partner Kin."""
+        pending = self._pending_partner_pose_after_move.get(thrall.thrall_id)
+        if pending is None:
+            return
+        if (now - pending.created_ts) > self._pending_partner_pose_timeout_sec:
+            self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
+            return
+
+        partner_kin = self.registry.get(pending.partner_thrall_id)
+        if partner_kin is None or not partner_kin.is_online:
+            self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
+            return
+
+        dist = thrall.current_pos.distance_to(partner_kin.current_pos)
+        dz = abs(thrall.current_pos.z - partner_kin.current_pos.z)
+        if dist <= self._partner_pose_arrive_dist and dz < FLOOR_HEIGHT_DIFF_UNITS:
+            self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
+            await self._activate_pending_partner_pose(thrall, partner_kin, pending, now)
+            return
+
+        # If partner moved while we were walking, chase once before giving up
+        if pending.retries < 1 and thrall.nearby_players_count > 0:
+            pending.retries += 1
+            thrall.mode = ThrallMode.AUTONOMOUS
+            thrall.target_pos = partner_kin.current_pos.model_copy()
+            thrall.target_location_name = partner_kin.thrall_name
+            self.registry.save()
+            await self.ipc_bridge.emit_for_thrall(
+                thrall,
+                [
+                    OutboxCommand(
+                        command_type="MOVE_TO",
+                        thrall_id=thrall.thrall_id,
+                        payload={
+                            "pos": partner_kin.current_pos.model_dump(),
+                            "location_name": partner_kin.thrall_name,
+                        },
+                    )
+                ],
+            )
+            logger.info(
+                "Partner %s moved during approach (dist=%.0f, dz=%.0f); retrying MOVE_TO for %s",
+                partner_kin.thrall_name,
+                dist,
+                dz,
+                thrall.thrall_name,
+            )
+            return
+
+        self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
+        lm = self.locations.nearest_personal_landmark(
+            partner_kin.current_pos, owner_id=thrall.owner_steam_id
+        )
+        rel = describe_relative_position(
+            thrall.current_pos, partner_kin.current_pos, landmark_label=lm
+        )
+        logger.info(
+            "Auto-approach for partner pose %r could not reach %s (%s)",
+            pending.label,
+            partner_kin.thrall_name,
+            rel,
+        )
+        if thrall.is_online:
+            self.enqueue_prompt(
+                thrall.thrall_id,
+                f"[World Event]: You tried to walk over to {partner_kin.thrall_name} for '{pending.label}', "
+                f"but couldn't reach them ({rel}). Ask them to come meet you or try [MOVE: {partner_kin.thrall_name}].",
+                source="pose_feedback",
+            )
+
     def _find_kin_by_name(
         self,
         name_query: str,
@@ -1814,10 +2088,43 @@ class WorldEngine:
             )
             if thrall.is_online:
                 who = partner_name or "your partner"
+                rel_hint = ""
+                if partner_name:
+                    p_kin = self._find_kin_by_name(
+                        partner_name,
+                        exclude_thrall_id=thrall.thrall_id,
+                        exclude_kin_id=thrall.kin_id,
+                    )
+                    if p_kin is not None:
+                        p_lm = self.locations.nearest_personal_landmark(
+                            p_kin.current_pos, owner_id=thrall.owner_steam_id
+                        )
+                        rel_hint = describe_relative_position(
+                            thrall.current_pos, p_kin.current_pos, landmark_label=p_lm
+                        )
+                    else:
+                        recent_p = self._get_recent_player_pos(partner_name, now)
+                        if recent_p is not None:
+                            p_lm = self.locations.nearest_personal_landmark(
+                                recent_p[1], owner_id=thrall.owner_steam_id
+                            )
+                            rel_hint = describe_relative_position(
+                                thrall.current_pos, recent_p[1], landmark_label=p_lm
+                            )
+                if rel_hint:
+                    msg = (
+                        f"[World Event]: You tried to start '{label or 'partner pose'}' with {who}, "
+                        f"but they are too far away ({rel_hint}). Use [MOVE: {who}] to walk to them first, "
+                        "or ask them to come closer."
+                    )
+                else:
+                    msg = (
+                        f"[World Event]: You tried to start '{label or 'partner pose'}' with {who}, "
+                        f"but they were not close enough right now. Use [MOVE: {who}] to walk closer or ask them to come to you."
+                    )
                 self.enqueue_prompt(
                     thrall.thrall_id,
-                    f"[World Event]: You tried to start '{label or 'partner pose'}' with {who}, "
-                    "but they were not close enough right now.",
+                    msg,
                     source="pose_feedback",
                 )
         elif status == "EQUIP_ON_OK":
@@ -1998,6 +2305,15 @@ class WorldEngine:
                 target_name = "SELF"
             return [(cls._normalize_wardrobe_token(raw_item), target_name)]
 
+        if " / " in text:
+            parts = [p.strip() for p in text.split("/") if p.strip()]
+            if len(parts) >= 2:
+                raw_item = parts[0]
+                target_name = parts[-1]
+                if target_name.strip().lower() in ("self", "me", "myself", self_name.strip().lower()):
+                    target_name = "SELF"
+                return [(cls._normalize_wardrobe_token(raw_item), target_name)]
+
         if " from " in text.lower():
             idx = text.lower().rfind(" from ")
             raw_item = text[:idx].strip()
@@ -2043,6 +2359,8 @@ class WorldEngine:
         """Parse ``ItemName | PartnerName`` (or ``ItemName on/an/auf PartnerName``) into ``(item, partner)``."""
         text = raw_arg.strip()
         parts = [p.strip() for p in text.split("|") if p.strip()]
+        if len(parts) == 1 and "/" in text:
+            parts = [p.strip() for p in text.split("/") if p.strip()]
         if len(parts) == 1:
             low = text.lower()
             for sep in (" on ", " onto ", " an ", " auf ", " für ", " fuer "):
@@ -2062,6 +2380,8 @@ class WorldEngine:
         text = raw_arg.strip()
         swap = False
         parts = [p.strip() for p in text.split("|") if p.strip()]
+        if len(parts) == 1 and "/" in text:
+            parts = [p.strip() for p in text.split("/") if p.strip()]
         if len(parts) == 1 and " with " in text.lower():
             idx = text.lower().rfind(" with ")
             parts = [text[:idx].strip(), text[idx + 6 :].strip()]
@@ -2381,6 +2701,8 @@ class WorldEngine:
                 if action.mode != ThrallMode.AUTONOMOUS and action.move_target is None:
                     thrall.target_pos = None
                     thrall.target_location_name = None
+                    if not action.partner_pose:
+                        self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
                 outbox_cmds.append(
                     OutboxCommand(
                         command_type="SET_MODE",
@@ -2453,19 +2775,31 @@ class WorldEngine:
                 if rel is not None:
                     dest_name, dest_pos = rel
                 else:
-                    resolved = self.locations.resolve(
-                        action.move_target, owner_id=thrall.owner_steam_id
-                    )
-                    if resolved is not None:
-                        dest_name, dest_pos = resolved
+                    entity_target = self._find_move_target_entity(thrall, action.move_target)
+                    if entity_target is not None:
+                        dest_name, dest_pos = entity_target
                     else:
-                        logger.warning(
-                            "Unknown MOVE location %r requested by %s; ignoring move tag.",
-                            action.move_target,
-                            thrall.thrall_name,
+                        resolved = self.locations.resolve(
+                            action.move_target, owner_id=thrall.owner_steam_id
                         )
+                        if resolved is None:
+                            stripped_loc = self._strip_move_preposition(action.move_target)
+                            if stripped_loc and stripped_loc != action.move_target.strip():
+                                resolved = self.locations.resolve(
+                                    stripped_loc, owner_id=thrall.owner_steam_id
+                                )
+                        if resolved is not None:
+                            dest_name, dest_pos = resolved
+                        else:
+                            logger.warning(
+                                "Unknown MOVE location %r requested by %s; ignoring move tag.",
+                                action.move_target,
+                                thrall.thrall_name,
+                            )
 
             if dest_pos is not None:
+                if not action.partner_pose:
+                    self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
                 # Always ensure AUTONOMOUS mode when a valid MOVE_TO is issued
                 # (prevents conflicting [MODE: FOLLOW] + [MOVE: ...] in the same reply).
                 if thrall.mode != ThrallMode.AUTONOMOUS:
@@ -2518,6 +2852,7 @@ class WorldEngine:
                         )
                 thrall.target_pos = None
                 thrall.target_location_name = None
+                self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
             outbox_cmds.append(
                 OutboxCommand(
                     command_type="USE_OBJECT",
@@ -2587,6 +2922,7 @@ class WorldEngine:
                 if raw_pose.upper() in STOP_KEYWORDS:
                     thrall.active_pose = ""
                     self._clear_partner_link(thrall)
+                    self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="PLAY_POSE",
@@ -2715,6 +3051,7 @@ class WorldEngine:
                 if scene_q.upper() in STOP_KEYWORDS:
                     thrall.active_pose = ""
                     self._clear_partner_link(thrall)
+                    self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
                     outbox_cmds.append(
                         OutboxCommand(
                             command_type="PLAY_POSE",
@@ -2728,38 +3065,99 @@ class WorldEngine:
                         self._clear_partner_link(thrall)
                         thrall_montage = scene.actor_a_path if swap_roles else scene.actor_b_path
                         partner_montage = scene.actor_b_path if swap_roles else scene.actor_a_path
-                        thrall.active_pose = f"Partner: {scene.name} ({partner_name})"
-                        thrall.active_partner_name = partner_name
 
-                        # If the target partner is another registered online Kin, sync their state
-                        # and record feedback so they know they are now in this 2-actor scene together!
+                        # Check whether the target partner is another registered online Kin
                         partner_kin = self._find_kin_by_name(
                             partner_name,
                             exclude_thrall_id=thrall.thrall_id,
                             exclude_kin_id=thrall.kin_id,
                         )
-                        if partner_kin is not None:
-                            self._clear_partner_link(partner_kin)
-                            thrall.active_partner_id = partner_kin.thrall_id
-                            thrall.active_partner_name = partner_kin.thrall_name
-                            partner_kin.active_pose = f"Partner: {scene.name} ({thrall.thrall_name})"
-                            partner_kin.active_partner_id = thrall.thrall_id
-                            partner_kin.active_partner_name = thrall.thrall_name
-                            partner_name = partner_kin.thrall_name
-                            partner_scene_note_for_kin = (partner_kin.thrall_id, scene.name)
-
-                        outbox_cmds.append(
-                            OutboxCommand(
-                                command_type="PLAY_PARTNER_POSE",
-                                thrall_id=thrall.thrall_id,
-                                payload={
-                                    "partner_name": partner_name,
-                                    "thrall_montage": thrall_montage,
-                                    "partner_montage": partner_montage,
-                                    "label": scene.name,
-                                },
+                        if (
+                            partner_kin is not None
+                            and thrall.nearby_players_count > 0
+                            and self._needs_partner_approach(thrall, partner_kin.current_pos)
+                        ):
+                            # Too far apart or on a different floor: auto-walk to partner_kin first,
+                            # then trigger PLAY_PARTNER_POSE seamlessly on arrival / proximity sync!
+                            if thrall.mode != ThrallMode.AUTONOMOUS:
+                                thrall.mode = ThrallMode.AUTONOMOUS
+                                replaced = False
+                                for cmd in outbox_cmds:
+                                    if cmd.command_type == "SET_MODE":
+                                        cmd.payload["mode"] = ThrallMode.AUTONOMOUS.value
+                                        replaced = True
+                                        break
+                                if not replaced:
+                                    outbox_cmds.append(
+                                        OutboxCommand(
+                                            command_type="SET_MODE",
+                                            thrall_id=thrall.thrall_id,
+                                            payload={"mode": ThrallMode.AUTONOMOUS.value},
+                                        )
+                                    )
+                            thrall.target_pos = partner_kin.current_pos.model_copy()
+                            thrall.target_location_name = partner_kin.thrall_name
+                            replaced_move = False
+                            for cmd in outbox_cmds:
+                                if cmd.command_type == "MOVE_TO":
+                                    cmd.payload["pos"] = partner_kin.current_pos.model_dump()
+                                    cmd.payload["location_name"] = partner_kin.thrall_name
+                                    replaced_move = True
+                                    break
+                            if not replaced_move:
+                                outbox_cmds.append(
+                                    OutboxCommand(
+                                        command_type="MOVE_TO",
+                                        thrall_id=thrall.thrall_id,
+                                        payload={
+                                            "pos": partner_kin.current_pos.model_dump(),
+                                            "location_name": partner_kin.thrall_name,
+                                        },
+                                    )
+                                )
+                            self._pending_partner_pose_after_move[thrall.thrall_id] = PendingPartnerPose(
+                                partner_thrall_id=partner_kin.thrall_id,
+                                partner_name=partner_kin.thrall_name,
+                                thrall_montage=thrall_montage,
+                                partner_montage=partner_montage,
+                                label=scene.name,
+                                created_ts=now,
                             )
-                        )
+                            logger.info(
+                                "Auto-walking %s to %s (dist=%.0f, dz=%.0f) before starting partner pose %r",
+                                thrall.thrall_name,
+                                partner_kin.thrall_name,
+                                thrall.current_pos.distance_to(partner_kin.current_pos),
+                                abs(thrall.current_pos.z - partner_kin.current_pos.z),
+                                scene.name,
+                            )
+                        else:
+                            self._pending_partner_pose_after_move.pop(thrall.thrall_id, None)
+                            thrall.active_pose = f"Partner: {scene.name} ({partner_name})"
+                            thrall.active_partner_name = partner_name
+
+                            if partner_kin is not None:
+                                self._clear_partner_link(partner_kin)
+                                thrall.active_partner_id = partner_kin.thrall_id
+                                thrall.active_partner_name = partner_kin.thrall_name
+                                partner_kin.active_pose = f"Partner: {scene.name} ({thrall.thrall_name})"
+                                partner_kin.active_partner_id = thrall.thrall_id
+                                partner_kin.active_partner_name = thrall.thrall_name
+                                partner_name = partner_kin.thrall_name
+                                partner_scene_note_for_kin = (partner_kin.thrall_id, scene.name)
+
+                            outbox_cmds.append(
+                                OutboxCommand(
+                                    command_type="PLAY_PARTNER_POSE",
+                                    thrall_id=thrall.thrall_id,
+                                    payload={
+                                        "partner_name": partner_name,
+                                        "thrall_montage": thrall_montage,
+                                        "partner_montage": partner_montage,
+                                        "label": scene.name,
+                                    },
+                                )
+                            )
                     else:
                         logger.warning(
                             "Unknown DD partner scene %r requested by %s; ignoring.",
@@ -3209,6 +3607,14 @@ class WorldEngine:
                     f'[Nearby companion {speaker.thrall_name} moves close, starts a 2-actor scene '
                     f'"{partner_scene_note[1]}" with you, and says]: {chat_text}'
                 )
+            elif abs(listener.current_pos.z - speaker.current_pos.z) >= FLOOR_HEIGHT_DIFF_UNITS:
+                spk_lm = self.locations.nearest_personal_landmark(
+                    speaker.current_pos, owner_id=listener.owner_steam_id
+                )
+                rel = describe_relative_position(
+                    listener.current_pos, speaker.current_pos, landmark_label=spk_lm
+                )
+                prompt = f"[Companion {speaker.thrall_name} ({rel}) calls out]: {chat_text}"
             else:
                 prompt = f"[Nearby companion {speaker.thrall_name} says]: {chat_text}"
             self.enqueue_prompt(listener.thrall_id, prompt, source="kin_chat")
@@ -3346,7 +3752,7 @@ class WorldEngine:
                 only_online=True,
             )
             nearby_str = (
-                ", ".join(peer.thrall_name for peer, _ in nearby_pairs)
+                ", ".join(self._format_companion_spatial(thrall, peer) for peer, _ in nearby_pairs[:6])
                 if nearby_pairs
                 else "no other companions"
             )
