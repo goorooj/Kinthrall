@@ -146,6 +146,9 @@ class WorldEngine:
         self._partner_pose_max_direct_dist: float = 380.0
         self._partner_pose_arrive_dist: float = 450.0
         self._pending_partner_pose_timeout_sec: float = 90.0
+        self._external_pose_debounce_sec: float = 2.0
+        self._pending_external_pose_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._active_external_partner_scene: dict[str, tuple[str, str]] = {}
         self._player_positions: dict[str, tuple[str, Position, float]] = {}
         self._player_pos_ttl_sec: float = 300.0
         self._last_task_callback_ts: dict[str, float] = {}
@@ -201,6 +204,9 @@ class WorldEngine:
     def request_stop(self) -> None:
         """Signal all background loops to terminate cleanly."""
         self._stop_event.set()
+        for task in list(self._pending_external_pose_tasks.values()):
+            task.cancel()
+        self._pending_external_pose_tasks.clear()
 
     # ------------------------------------------------------------------
     # Prompt queuing & execution
@@ -2038,28 +2044,184 @@ class WorldEngine:
             return partner
         return None
 
+    def _find_kin_for_external_pose(
+        self, char_name: str, partner_name: str, now: float
+    ) -> ThrallRecord | None:
+        """Resolve an online Kin by character name for player-initiated pose events.
+
+        Disambiguates duplicate Kin names by choosing the Kin closest to *partner_name*.
+        """
+        q = char_name.strip().lower()
+        if not q:
+            return None
+        exact: list[ThrallRecord] = []
+        partial: list[ThrallRecord] = []
+        for rec in self.registry.all():
+            if not rec.is_online:
+                continue
+            rn = rec.thrall_name.strip().lower()
+            if rn == q:
+                exact.append(rec)
+            elif q in rn or rn in q:
+                partial.append(rec)
+        candidates = exact or partial
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        if partner_name:
+            recent_p = self._get_recent_player_pos(partner_name, now)
+            if recent_p is not None:
+                p_pos = recent_p[1]
+                return min(candidates, key=lambda r: r.current_pos.distance_to(p_pos))
+        return candidates[0]
+
+    def _cancel_external_pose_debounce(self, thrall_id: str) -> None:
+        prev = self._pending_external_pose_tasks.pop(thrall_id, None)
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+    def _schedule_external_partner_prompt(
+        self,
+        thrall_id: str,
+        scene_name: str,
+        partner_name: str,
+        prompt: str,
+    ) -> None:
+        """Debounce player-initiated partner pose prompts so DD menu cycling doesn't spam Kindroid."""
+        self._cancel_external_pose_debounce(thrall_id)
+        delay = float(self._external_pose_debounce_sec)
+        if delay <= 0.0:
+            self._active_external_partner_scene[thrall_id] = (scene_name, partner_name)
+            self.enqueue_prompt(thrall_id, prompt, source="pose_feedback")
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._active_external_partner_scene[thrall_id] = (scene_name, partner_name)
+            self.enqueue_prompt(thrall_id, prompt, source="pose_feedback")
+            return
+
+        async def _delayed_notify() -> None:
+            try:
+                await asyncio.sleep(delay)
+                rec = self.registry.get(thrall_id)
+                if rec is None or not rec.is_online or not rec.active_pose:
+                    return
+                self._active_external_partner_scene[thrall_id] = (scene_name, partner_name)
+                self.enqueue_prompt(thrall_id, prompt, source="pose_feedback")
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._pending_external_pose_tasks.get(thrall_id) is asyncio.current_task():
+                    self._pending_external_pose_tasks.pop(thrall_id, None)
+
+        task = loop.create_task(_delayed_notify())
+        self._pending_external_pose_tasks[thrall_id] = task
+
     def _handle_pose_event(self, event: InboxEvent, now: float) -> None:
-        """Process live UE5 pose feedback (started, stopped, partner left, partner not found)."""
+        """Process live UE5 pose feedback (started, stopped, partner left, partner not found, player-initiated DD)."""
         thrall_id = self._resolve_event_thrall_id(event)
         if not thrall_id:
             return
+        p = event.payload
+        partner_name = str(p.get("partner_name", "")).strip()
         thrall = self.registry.get(thrall_id)
+        if thrall is None and thrall_id.upper().startswith("CHARNAME:"):
+            char_name = thrall_id.split(":", 1)[1].strip()
+            thrall = self._find_kin_for_external_pose(char_name, partner_name, now)
         if thrall is None:
             return
 
-        p = event.payload
         status = str(p.get("status", "")).strip().upper()
         label = str(p.get("label", p.get("pose", ""))).strip()
-        partner_name = str(p.get("partner_name", "")).strip()
 
         if status in ("STARTED", "PARTNER_STARTED"):
+            self._cancel_external_pose_debounce(thrall.thrall_id)
+            self._active_external_partner_scene.pop(thrall.thrall_id, None)
             thrall.active_pose = (
                 f"Partner: {label} ({partner_name})" if partner_name else (label or thrall.active_pose)
             )
             thrall.last_active_ts = now
             self.registry.save()
             logger.info("Pose feedback %s for %s: %s", status, thrall.thrall_name, thrall.active_pose)
+        elif status in ("EXTERNAL_PARTNER_STARTED", "PLAYER_PARTNER_STARTED"):
+            if "|" in label:
+                t_montage, p_montage = (part.strip() for part in label.split("|", 1))
+            else:
+                t_montage, p_montage = label, ""
+            match = self.dd_catalog.resolve_external_partner_montages(t_montage, p_montage)
+            if not match.is_partner_match:
+                logger.debug(
+                    "Ignoring non-matching external montage for %s: label=%r (resolved=%r)",
+                    thrall.thrall_name,
+                    label,
+                    match.scene_name,
+                )
+                return
+
+            scene_name = match.scene_name or "Partner Pose"
+            who = partner_name or "A nearby player"
+            prev_active = self._active_external_partner_scene.get(thrall.thrall_id)
+            thrall.active_pose = f"Partner: {scene_name} ({who})"
+            thrall.active_partner_id = ""
+            thrall.active_partner_name = who
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info(
+                "Player-initiated partner pose for %s with %s: %s (montages=%r, role=%s, catalog=%s)",
+                thrall.thrall_name,
+                who,
+                scene_name,
+                label,
+                match.kin_role or "-",
+                match.matched_catalog,
+            )
+            if thrall.is_online:
+                role_parts: list[str] = []
+                if match.kin_role:
+                    role_parts.append(f"you are {match.kin_role}")
+                if match.roles:
+                    role_parts.append(match.roles)
+                role_clause = f" ({'; '.join(role_parts)})" if role_parts else ""
+                desc_clause = f" — {match.description}" if match.description else ""
+                if prev_active is not None:
+                    verb = f"{who} switched your partner animation to '{scene_name}'"
+                else:
+                    verb = f"{who} just started the partner animation '{scene_name}' with you"
+                prompt = (
+                    f"[World Event]: {verb}{role_clause}{desc_clause}. "
+                    "You are currently in this pose together — react naturally in character with [CHAT:] "
+                    "(and optional [FACE:]). Do NOT send [PARTNER_POSE:], [POSE:], or [MOVE:] unless you "
+                    "intentionally want to change or end the scene."
+                )
+                self._schedule_external_partner_prompt(thrall.thrall_id, scene_name, who, prompt)
+        elif status in ("EXTERNAL_PARTNER_STOPPED", "PLAYER_PARTNER_STOPPED"):
+            self._cancel_external_pose_debounce(thrall.thrall_id)
+            notified = self._active_external_partner_scene.pop(thrall.thrall_id, None)
+            prev_pose = thrall.active_pose
+            thrall.active_pose = ""
+            self._clear_partner_link(thrall)
+            thrall.last_active_ts = now
+            self.registry.save()
+            logger.info(
+                "Player-initiated partner pose ended for %s (was %r, notified=%s)",
+                thrall.thrall_name,
+                prev_pose,
+                bool(notified),
+            )
+            if notified is not None and thrall.is_online:
+                prev_scene, prev_who = notified
+                who = partner_name or prev_who or "Your partner"
+                self.enqueue_prompt(
+                    thrall.thrall_id,
+                    f"[World Event]: {who} ended the '{prev_scene}' partner animation. You are standing freely again.",
+                    source="pose_feedback",
+                )
         elif status in ("STOPPED", "PARTNER_LEFT"):
+            self._cancel_external_pose_debounce(thrall.thrall_id)
+            self._active_external_partner_scene.pop(thrall.thrall_id, None)
             prev_pose = label or thrall.active_pose
             prev_partner = partner_name or thrall.active_partner_name
             thrall.active_pose = ""

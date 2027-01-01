@@ -186,6 +186,62 @@ class PartnerSceneMatch:
     description: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class ExternalPartnerMatch:
+    """Resolved player-initiated Devious Desires (or mod) partner animation."""
+
+    scene_name: str
+    description: str = ""
+    category: str = ""
+    roles: str = ""
+    kin_role: str = ""
+    matched_catalog: bool = False
+    is_partner_match: bool = True
+
+
+def _extract_asset_name(raw: str) -> str:
+    """Extract bare UE asset name from either a full soft path or an object name."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    if "." in s:
+        s = s.rsplit(".", 1)[-1]
+    return s.strip()
+
+
+def _montage_stem_and_role(asset_name: str) -> tuple[str, str]:
+    """Strip montage/actor suffixes -> (lowercased_stem, 'Actor A'|'Actor B'|'Actor C'|'')."""
+    base = _extract_asset_name(asset_name)
+    if not base:
+        return "", ""
+    # Strip trailing _Montage or _M (case-insensitive)
+    base = re.sub(r"_(?:montage|m)$", "", base, flags=re.I)
+    role = ""
+    m = re.search(r"_([A-E])(?:_[FM])?$", base, flags=re.I)
+    if m:
+        role = f"Actor {m.group(1).upper()}"
+        base = base[: m.start()]
+    return base.lower(), role
+
+
+def _prettify_montage_name(asset_name: str) -> str:
+    """Convert a raw UE montage asset name into a readable pose label."""
+    base = _extract_asset_name(asset_name)
+    if not base:
+        return "Partner Pose"
+    base = re.sub(r"^(?:FTDD|DD|RP)_(?:pA|cA|Anim|emote|Conan_Anim)_?", "", base, flags=re.I)
+    base = re.sub(r"^(?:FTDD|DD|RP)_", "", base, flags=re.I)
+    base = re.sub(r"_(?:montage|m)$", "", base, flags=re.I)
+    base = re.sub(r"_[A-E](?:_[FM])?$", "", base, flags=re.I)
+    # Split camelCase and underscores
+    base = re.sub(r"([a-z])([A-Z])", r"\1 \2", base)
+    base = re.sub(r"[_\-]+", " ", base)
+    base = re.sub(r"\s+", " ", base).strip()
+    return base or _extract_asset_name(asset_name)
+
+
 def _norm(text: str) -> str:
     """Normalize pose query text for token & fuzzy comparison."""
     s = text.lower().strip()
@@ -631,6 +687,9 @@ class DeviousDesiresCatalog:
         self.eyes: list[dict[str, Any]] = []
         self.mouth: list[dict[str, Any]] = []
         self.partner: list[dict[str, Any]] = []
+        self._partner_by_asset: dict[str, tuple[dict[str, Any], str]] = {}
+        self._partner_by_stem: dict[str, dict[str, Any]] = {}
+        self._solo_by_asset: dict[str, dict[str, Any]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -648,6 +707,21 @@ class DeviousDesiresCatalog:
         self.eyes = list(data.get("eyes", []))
         self.mouth = list(data.get("mouth", []))
         self.partner = list(data.get("partner", []))
+        self._partner_by_asset.clear()
+        self._partner_by_stem.clear()
+        self._solo_by_asset.clear()
+        for entry in self.partner:
+            stem = str(entry.get("stem", "")).strip().lower()
+            if stem:
+                self._partner_by_stem[stem] = entry
+            for key, role in (("actor_a", "Actor A"), ("actor_b", "Actor B")):
+                asset = _extract_asset_name(str(entry.get(key, ""))).lower()
+                if asset:
+                    self._partner_by_asset[asset] = (entry, role)
+        for entry in self.solo:
+            asset = _extract_asset_name(str(entry.get("asset", "") or entry.get("path", ""))).lower()
+            if asset:
+                self._solo_by_asset[asset] = entry
         logger.info(
             "Loaded official Devious Desires catalog: %d solo, %d arms, %d eyes, %d mouth, %d partner scenes",
             len(self.solo),
@@ -841,6 +915,107 @@ class DeviousDesiresCatalog:
             category=str(entry.get("category", "")),
             roles=str(entry.get("roles", "")),
             description=str(entry.get("description", "")),
+        )
+
+    def resolve_external_partner_montages(
+        self, thrall_montage: str, player_montage: str = ""
+    ) -> ExternalPartnerMatch:
+        """Reverse-resolve UE5 montage asset names from a player-initiated partner scene."""
+        t_name = _extract_asset_name(thrall_montage)
+        p_name = _extract_asset_name(player_montage)
+        t_low = t_name.lower()
+        p_low = p_name.lower()
+        t_stem, t_role = _montage_stem_and_role(t_name)
+        p_stem, p_role = _montage_stem_and_role(p_name)
+
+        t_hit = self._partner_by_asset.get(t_low) if t_low else None
+        p_hit = self._partner_by_asset.get(p_low) if p_low else None
+
+        def _make_catalog_match(
+            entry: dict[str, Any], role: str, *, is_match: bool = True
+        ) -> ExternalPartnerMatch:
+            return ExternalPartnerMatch(
+                scene_name=str(entry.get("name", "")),
+                description=str(entry.get("description", "")),
+                category=str(entry.get("category", "")),
+                roles=str(entry.get("roles", "")),
+                kin_role=role,
+                matched_catalog=True,
+                is_partner_match=is_match,
+            )
+
+        # 1. Both montages are known official DD partner assets
+        if t_hit and p_hit:
+            if t_hit[0].get("stem") == p_hit[0].get("stem"):
+                return _make_catalog_match(t_hit[0], t_hit[1], is_match=True)
+            # Bystander thrall is in a completely different partner scene
+            return _make_catalog_match(t_hit[0], t_hit[1], is_match=False)
+
+        # 2. Thrall montage is a known partner asset
+        if t_hit:
+            if p_low and p_low in self._solo_by_asset and t_stem != p_stem:
+                return _make_catalog_match(t_hit[0], t_hit[1], is_match=False)
+            return _make_catalog_match(t_hit[0], t_hit[1], is_match=True)
+
+        # 3. Player montage is a known partner asset (e.g. 3-actor scene or variant on Thrall)
+        if p_hit:
+            if t_low and t_low in self._solo_by_asset:
+                return ExternalPartnerMatch(
+                    scene_name=str(self._solo_by_asset[t_low].get("name", t_name)),
+                    matched_catalog=True,
+                    is_partner_match=False,
+                )
+            inferred_role = t_role or ("Actor B" if p_hit[1] == "Actor A" else "Actor A")
+            if not t_stem or not p_stem or t_stem == p_stem or t_stem.startswith(p_stem) or p_stem.startswith(t_stem):
+                return _make_catalog_match(p_hit[0], inferred_role, is_match=True)
+            return _make_catalog_match(p_hit[0], inferred_role, is_match=False)
+
+        # 4. Neither is in the 118-scene 2-actor subset (e.g. 3-some FTDD_pA_3S_*, DD default idle, or 3rd-party DD pack)
+        if t_low and t_low in self._solo_by_asset and t_stem != p_stem:
+            return ExternalPartnerMatch(
+                scene_name=str(self._solo_by_asset[t_low].get("name", t_name)),
+                matched_catalog=True,
+                is_partner_match=False,
+            )
+
+        # Check stem catalog match first
+        for stem_cand, role_cand in ((t_stem, t_role), (p_stem, t_role or p_role)):
+            if stem_cand and stem_cand in self._partner_by_stem:
+                same = (not t_stem or not p_stem or t_stem == p_stem)
+                return _make_catalog_match(self._partner_by_stem[stem_cand], role_cand, is_match=same)
+
+        # Compare stems for uncataloged / 3rd-party partner packs
+        if t_stem and p_stem:
+            same_stem = (
+                t_stem == p_stem
+                or t_stem.startswith(p_stem)
+                or p_stem.startswith(t_stem)
+            )
+            if not same_stem:
+                # Check substantial shared prefix (excluding generic 'ftdd_pa_' / 'ftdd_')
+                t_core = re.sub(r"^(?:ftdd|dd|rp)_(?:pa|ca|anim)?_?", "", t_stem)
+                p_core = re.sub(r"^(?:ftdd|dd|rp)_(?:pa|ca|anim)?_?", "", p_stem)
+                prefix_len = 0
+                for a, b in zip(t_core, p_core):
+                    if a == b:
+                        prefix_len += 1
+                    else:
+                        break
+                same_stem = prefix_len >= 5
+            return ExternalPartnerMatch(
+                scene_name=_prettify_montage_name(t_name or p_name),
+                category="Partner",
+                kin_role=t_role,
+                matched_catalog=False,
+                is_partner_match=same_stem,
+            )
+
+        return ExternalPartnerMatch(
+            scene_name=_prettify_montage_name(t_name or p_name),
+            category="Partner",
+            kin_role=t_role,
+            matched_catalog=False,
+            is_partner_match=bool(t_name or p_name),
         )
 
 

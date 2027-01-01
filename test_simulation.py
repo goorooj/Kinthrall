@@ -1364,7 +1364,102 @@ async def test_devious_desires_addon() -> None:
             assert "[END SYSTEM CONTEXT]" in huge_prompt
             assert "END_MARKER" in huge_prompt
 
-            logger.info("PASS: Optional Devious Desires addon gating, official names, semantic description matching, solo/arm/face layers, Kin-to-Kin partner scenes, EQUIP_ON restraints, POSE_EVENT feedback, prompt budget protection, and restart persistence verified.")
+            # 8. Player-initiated Devious Desires partner animations (CHARNAME resolution, reverse catalog,
+            #    bystander solo-pose filtering, menu-cycling debounce, and EXTERNAL_PARTNER_STOPPED)
+            ext_bridal = engine.dd_catalog.resolve_external_partner_montages(
+                "FTDD_cA_Bridal_B_M", "FTDD_cA_Bridal_A_M"
+            )
+            assert ext_bridal.is_partner_match and ext_bridal.matched_catalog
+            assert ext_bridal.scene_name == "Carry - Bridal", ext_bridal
+            assert ext_bridal.kin_role == "Actor B", ext_bridal
+
+            ext_bystander = engine.dd_catalog.resolve_external_partner_montages(
+                "FTDD_emote_sitting_chair_f_Montage", "FTDD_cA_Bridal_A_M"
+            )
+            assert not ext_bystander.is_partner_match, ext_bystander
+
+            ext_3s = engine.dd_catalog.resolve_external_partner_montages(
+                "FTDD_pA_3S_LiftedNelson_B_M", "FTDD_pA_3S_LiftedNelson_A_M"
+            )
+            assert ext_3s.is_partner_match
+            assert "Lifted Nelson" in ext_3s.scene_name, ext_3s
+
+            # Clear any prior queued prompts for Lydia and test fast menu-cycling debounce
+            engine._pending_by_thrall.pop("Thrall_DD_2", None)
+            engine._scheduled_thralls.discard("Thrall_DD_2")
+            engine._external_pose_debounce_sec = 0.05
+
+            # Player cycles through Bridal Carry -> Romantic Kiss within 50ms -> only Romantic Kiss notifies Lydia
+            kiss_scene = engine.dd_catalog.resolve_partner_scene("Romantic Kiss")
+            assert kiss_scene is not None
+            kiss_b = kiss_scene.actor_b_path.rsplit(".", 1)[-1]
+            kiss_a = kiss_scene.actor_a_path.rsplit(".", 1)[-1]
+
+            engine._handle_pose_event(
+                InboxEvent(
+                    event_type="POSE_EVENT",
+                    thrall_id="CHARNAME:Lydia",
+                    payload={
+                        "status": "EXTERNAL_PARTNER_STARTED",
+                        "label": "FTDD_cA_Bridal_B_M|FTDD_cA_Bridal_A_M",
+                        "partner_name": "Conan",
+                    },
+                ),
+                now=200.0,
+            )
+            engine._handle_pose_event(
+                InboxEvent(
+                    event_type="POSE_EVENT",
+                    thrall_id="CHARNAME:Lydia",
+                    payload={
+                        "status": "EXTERNAL_PARTNER_STARTED",
+                        "label": f"{kiss_b}|{kiss_a}",
+                        "partner_name": "Conan",
+                    },
+                ),
+                now=200.02,
+            )
+            # Bystander Nadia sitting on chair should be ignored
+            engine._pending_by_thrall.pop("Thrall_DD_1", None)
+            engine._scheduled_thralls.discard("Thrall_DD_1")
+            engine._handle_pose_event(
+                InboxEvent(
+                    event_type="POSE_EVENT",
+                    thrall_id="CHARNAME:Nadia",
+                    payload={
+                        "status": "EXTERNAL_PARTNER_STARTED",
+                        "label": "FTDD_emote_sitting_chair_f_Montage|FTDD_cA_Bridal_A_M",
+                        "partner_name": "Conan",
+                    },
+                ),
+                now=200.02,
+            )
+            await asyncio.sleep(0.10)
+            lydia_jobs = engine._pending_by_thrall.get("Thrall_DD_2", [])
+            assert len(lydia_jobs) == 1, f"Expected 1 debounced prompt for Lydia, got {lydia_jobs}"
+            assert "Romantic Kiss" in lydia_jobs[0].prompt and "Conan" in lydia_jobs[0].prompt, lydia_jobs[0].prompt
+            assert "Carry - Bridal" not in lydia_jobs[0].prompt
+            assert "Romantic Kiss" in registry.get("Thrall_DD_2").active_pose
+            assert not engine._pending_by_thrall.get("Thrall_DD_1"), "Bystander Nadia should not be notified"
+
+            # Player ends the partner animation -> clears active_pose and notifies Lydia
+            engine._handle_pose_event(
+                InboxEvent(
+                    event_type="POSE_EVENT",
+                    thrall_id="CHARNAME:Lydia",
+                    payload={
+                        "status": "EXTERNAL_PARTNER_STOPPED",
+                        "label": kiss_a,
+                        "partner_name": "Conan",
+                    },
+                ),
+                now=205.0,
+            )
+            assert registry.get("Thrall_DD_2").active_pose == ""
+            lydia_jobs_after = engine._pending_by_thrall.get("Thrall_DD_2", [])
+            assert len(lydia_jobs_after) == 2 and "ended the 'Romantic Kiss'" in lydia_jobs_after[-1].prompt
+
+            logger.info("PASS: Optional Devious Desires addon gating, official names, semantic description matching, solo/arm/face layers, Kin-to-Kin & Player-initiated partner scenes, EQUIP_ON restraints, POSE_EVENT feedback, prompt budget protection, and restart persistence verified.")
         finally:
             await kindroid.aclose()
 
