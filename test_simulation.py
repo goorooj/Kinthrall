@@ -3050,6 +3050,232 @@ async def test_spatial_awareness_and_partner_approach() -> None:
     logger.info("PASS: 3D spatial awareness, [MOVE: Companion], auto-approach partner poses, and '/' delimiter verified.")
 
 
+async def test_duplicate_name_disambiguation_and_combat_tactics() -> None:
+    """Verify duplicate Kin name disambiguation across owners + COMBAT_ALERT & [TACTICS:] battle system."""
+    from http_bridge import format_command_as_line
+
+    # 1. Parser checks for [TACTICS: ...] variants (including CLIENT_LOCAL '/' delimiter)
+    assert parse_action_response('[TACTICS: KO_NAMED]').tactics == ("KO_NAMED", "")
+    assert parse_action_response('[TACTICS: KO_TARGET | Dalinsia Snowhunter]').tactics == ("KO_TARGET", "Dalinsia Snowhunter")
+    assert parse_action_response('[TACTICS: KO_TARGET / Dalinsia Snowhunter]').tactics == ("KO_TARGET", "Dalinsia Snowhunter")
+    assert parse_action_response('[TACTICS: FOCUS | Dalinsia Snowhunter]').tactics == ("FOCUS", "Dalinsia Snowhunter")
+    assert parse_action_response('[TACTICS: AVOID_BOSS]').tactics == ("AVOID_BOSS", "")
+    assert parse_action_response('[TACTICS: AVOID | Red Mother]').tactics == ("AVOID_TARGET", "Red Mother")
+    assert parse_action_response('[TACTICS: LETHAL]').tactics == ("LETHAL", "")
+
+    with tempfile.TemporaryDirectory(prefix="kinthrall_dup_combat_") as tmp:
+        root = Path(tmp)
+        cfg = BridgeConfig(
+            kindroid_api_key="test_key",
+            ipc_dir=root / "ipc",
+            registry_path=root / "kin_registry.json",
+            locations_path=Path(__file__).resolve().parent / "locations.json",
+            player_landmarks_path=root / "player_landmarks.json",
+            log_dir=root / "logs",
+            enabled_addons=("devious_desires", "songweaver"),
+            enable_combat_alerts=True,
+            combat_alert_cooldown_sec=30.0,
+            combat_low_hp_threshold=35.0,
+        )
+        registry = KinRegistry(cfg.registry_path)
+        locations = LocationDirectory(
+            cfg.locations_path, player_landmarks_path=cfg.player_landmarks_path
+        )
+        ipc = IPCBridge(cfg.ipc_dir)
+
+        sent_prompts: list[tuple[str, str]] = []
+        reply_queue: list[str] = []
+
+        def mock_reply(kin_id: str, msg: str, _n: int) -> str:
+            sent_prompts.append((kin_id, msg))
+            return reply_queue.pop(0) if reply_queue else '[CHAT: "Understood."]'
+
+        kindroid = MockKindroidClient(mock_reply)
+        fake_now = [2000.0]
+        engine = WorldEngine(cfg, registry, locations, kindroid, ipc, clock=lambda: fake_now[0])
+        try:
+            # Register Player B's Ashley FIRST (far away at Base B) to prove registry order never wins!
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="thrall_ashley_b",
+                    payload={
+                        "thrall_name": "Ashley",
+                        "kin_id": "kin_ashley_b",
+                        "owner_steam_id": "otherplayer#12345",
+                        "mode": "GUARD",
+                        "current_pos": {"x": 90000.0, "y": 90000.0, "z": 0.0},
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            # Register Player A's Ashley & Clara at Base A
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="thrall_ashley_a",
+                    payload={
+                        "thrall_name": "Ashley",
+                        "kin_id": "kin_ashley_a",
+                        "owner_steam_id": "wyldcat#06087",
+                        "mode": "FOLLOW",
+                        "current_pos": {"x": 1000.0, "y": 1000.0, "z": 0.0},
+                        "equipped_weapon": "Star Metal Greatsword",
+                        "inventory": ["Star Metal Greatsword", "Steel Truncheon", "Songweaver's Lute"],
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="KIN_REGISTER",
+                    thrall_id="thrall_clara_a",
+                    payload={
+                        "thrall_name": "Clara",
+                        "kin_id": "kin_clara_a",
+                        "owner_steam_id": "wyldcat#06087",
+                        "mode": "GUARD",
+                        "current_pos": {"x": 1200.0, "y": 1000.0, "z": 0.0},
+                        "nearby_players_count": 1,
+                    },
+                )
+            )
+            await ipc.drain_outbox()
+
+            clara_a = registry.get("thrall_clara_a")
+            ashley_a = registry.get("thrall_ashley_a")
+            ashley_b = registry.get("thrall_ashley_b")
+            assert clara_a and ashley_a and ashley_b
+
+            # 2. Clara emits [MOVE: Ashley] & [PARTNER_POSE: Hug | Ashley] -> MUST pick Player A's local Ashley!
+            await engine.apply_action_command(clara_a, parse_action_response('[MOVE: Ashley]'))
+            out_m = await ipc.drain_outbox()
+            mv = [c for c in out_m if c.command_type == "MOVE_TO"]
+            assert len(mv) == 1 and mv[0].payload["pos"]["x"] == 1000.0, mv
+
+            await engine.apply_action_command(clara_a, parse_action_response('[PARTNER_POSE: Hug | Ashley]'))
+            out_p = await ipc.drain_outbox()
+            assert any(c.command_type == "PLAY_PARTNER_POSE" for c in out_p)
+            assert clara_a.active_partner_id == "thrall_ashley_a"
+            assert ashley_b.active_partner_id == ""
+
+            # 3. Same-room duplicate name disambiguation (Player B brings their Ashley right next to Player A's Ashley)
+            ashley_b.current_pos = Position(x=1300.0, y=1000.0, z=0.0)
+            sent_prompts.clear()
+            reply_queue.append('[CHAT: "I hear you!"]')
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_CHAT",
+                    payload={
+                        "player_name": "Daddy",
+                        "owner_steam_id": "wyldcat#06087",
+                        "message": "Ashley, stay sharp!",
+                        "pos": {"x": 1050.0, "y": 1000.0, "z": 0.0},
+                    },
+                )
+            )
+            await engine.drain_prompts(max_cycles=6)
+            # Name-directed chat with owner_steam_id MUST target wyldcat's Ashley first
+            assert sent_prompts[0][0] == "kin_ashley_a", sent_prompts
+            # Prompt for Player A's Ashley MUST disambiguate Player B's Ashley with owner tag
+            assert "Ashley (otherplayer's Kin," in sent_prompts[0][1], sent_prompts[0][1]
+            # Forwarded Kin-to-Kin chat to Player B's Ashley MUST label speaker with owner tag
+            b_prompts = [msg for kid, msg in sent_prompts if kid == "kin_ashley_b"]
+            assert b_prompts and "Ashley (wyldcat's Kin)" in b_prompts[0], b_prompts
+            await ipc.drain_outbox()
+
+            # 4. COMBAT_ALERT: Named T4 spotted ahead -> wakes Ashley with magic hint, sets KO_TARGET | Dalinsia Snowhunter!
+            sent_prompts.clear()
+            reply_queue.append(
+                '[CHAT: "I see Dalinsia Snowhunter ahead—switching to my truncheon for her!"] '
+                '[TACTICS: KO_TARGET | Dalinsia Snowhunter]'
+            )
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="COMBAT_ALERT",
+                    thrall_id="thrall_ashley_a",
+                    payload={
+                        "alert_kind": "NAMED_SPOTTED",
+                        "attacker": "Dalinsia Snowhunter [T4 NAMED]",
+                        "hp_percent": 100,
+                        "nearby_enemies": [
+                            "Cimmerian Fighter I (10m)",
+                            "Dalinsia Snowhunter [T4 NAMED] (18m)",
+                        ],
+                    },
+                )
+            )
+            processed = await engine.drain_prompts(max_cycles=4)
+            assert processed >= 1
+            assert sent_prompts and "Dalinsia Snowhunter [T4 NAMED]" in sent_prompts[0][1]
+            assert "[SING:" in sent_prompts[0][1]  # carries Songweaver's Lute!
+            assert "[TACTICS:" in sent_prompts[0][1]
+
+            out_t = await ipc.drain_outbox()
+            t_cmds = [c for c in out_t if c.command_type == "SET_TACTICS"]
+            assert len(t_cmds) == 1
+            assert t_cmds[0].payload == {"rule": "KO_TARGET", "target": "Dalinsia Snowhunter"}
+            assert format_command_as_line(t_cmds[0]) == "SET_TACTICS|thrall_ashley_a|KO_TARGET|Dalinsia Snowhunter"
+            assert ashley_a.combat_tactics == "KO_TARGET"
+            assert ashley_a.combat_tactics_target == "Dalinsia Snowhunter"
+
+            # 5. Repeated COMBAT_ALERT within 30s cooldown is throttled (zero extra API calls)
+            sent_prompts.clear()
+            fake_now[0] += 5.0
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="COMBAT_ALERT",
+                    thrall_id="thrall_ashley_a",
+                    payload={
+                        "alert_kind": "UNDER_ATTACK",
+                        "attacker": "Cimmerian Fighter I",
+                        "hp_percent": 82,
+                        "nearby_enemies": ["Cimmerian Fighter I (2m)"],
+                    },
+                )
+            )
+            assert await engine.drain_prompts(max_cycles=4) == 0
+
+            # 6. LOW_HP emergency (28% <= 35%) bypasses normal 30s cooldown once!
+            reply_queue.append('[CHAT: "I am badly hurt—pulling back!"] [TARGET: Passive]')
+            fake_now[0] += 5.0
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="COMBAT_ALERT",
+                    thrall_id="thrall_ashley_a",
+                    payload={
+                        "alert_kind": "LOW_HP",
+                        "attacker": "Red Mother [BOSS]",
+                        "hp_percent": 28,
+                        "nearby_enemies": ["Red Mother [BOSS] (6m)"],
+                    },
+                )
+            )
+            assert await engine.drain_prompts(max_cycles=4) >= 1
+            assert any("LOW HP" in msg for _, msg in sent_prompts)
+            await ipc.drain_outbox()
+
+            # 7. Sector wake (0 -> 1 player) restores persisted non-LETHAL tactics via SET_TACTICS
+            ashley_a.nearby_players_count = 0
+            await engine.handle_event(
+                InboxEvent(
+                    event_type="PLAYER_PROXIMITY_UPDATE",
+                    thrall_id="thrall_ashley_a",
+                    payload={"nearby_players_count": 1},
+                )
+            )
+            out_wake = await ipc.drain_outbox()
+            assert any(
+                c.command_type == "SET_TACTICS"
+                and c.payload == {"rule": "KO_TARGET", "target": "Dalinsia Snowhunter"}
+                for c in out_wake
+            ), out_wake
+        finally:
+            await kindroid.aclose()
+
+    logger.info("PASS: Duplicate Kin name disambiguation, COMBAT_ALERT, and [TACTICS:] battle system verified.")
+
+
 async def run_all_tests() -> None:
     test_action_tag_parser()
     test_modhttp_and_env_helpers()
@@ -3066,6 +3292,7 @@ async def run_all_tests() -> None:
     await test_mounted_thralls_compatibility()
     await test_client_local_per_owner_serialization()
     await test_spatial_awareness_and_partner_approach()
+    await test_duplicate_name_disambiguation_and_combat_tactics()
     print("\nALL SIMULATION CHECKS PASSED SUCCESSFULLY.")
 
 

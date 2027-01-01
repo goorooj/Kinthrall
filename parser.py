@@ -292,6 +292,109 @@ def _chat_mentions_landmark(text: str) -> bool:
     return bool(text and _LANDMARK_CHAT_RE.search(text))
 
 
+_COMBAT_TACTICS_CHAT_RE = re.compile(
+    r"\b("
+    r"combat\s+alert|raid|boss|skull|truncheon|knock\s*out|ko\b|capture|named\s+thrall|t4\b|"
+    r"village|camp|enemy|enemies|hostile|attack|fight|battle|weapon|focus\s+on|avoid|"
+    r"knüppel|knueppel|betäub|betaeub|fang|angriff|kampf|gegner|dorf|lager|waffe|töte|toete"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _chat_mentions_combat(text: str) -> bool:
+    return bool(text and _COMBAT_TACTICS_CHAT_RE.search(text))
+
+
+_TACTICS_RULE_MAP: dict[str, str] = {
+    "LETHAL": "LETHAL",
+    "NORMAL": "LETHAL",
+    "DEFAULT": "LETHAL",
+    "KILL": "LETHAL",
+    "KILL_ALL": "LETHAL",
+    "CLEAR": "LETHAL",
+    "RESET": "LETHAL",
+    "NONE": "LETHAL",
+    "KO_NAMED": "KO_NAMED",
+    "KNOCKOUT_NAMED": "KO_NAMED",
+    "CAPTURE_NAMED": "KO_NAMED",
+    "TRUNCHEON_NAMED": "KO_NAMED",
+    "KO_T4": "KO_NAMED",
+    "KO_TARGET": "KO_TARGET",
+    "KNOCKOUT_TARGET": "KO_TARGET",
+    "CAPTURE_TARGET": "KO_TARGET",
+    "TRUNCHEON_TARGET": "KO_TARGET",
+    "KO": "KO_TARGET",
+    "KNOCKOUT": "KO_TARGET",
+    "CAPTURE": "KO_TARGET",
+    "KO_ALL": "KO_ALL",
+    "KNOCKOUT_ALL": "KO_ALL",
+    "CAPTURE_ALL": "KO_ALL",
+    "NONLETHAL": "KO_ALL",
+    "NON_LETHAL": "KO_ALL",
+    "TRUNCHEON_ALL": "KO_ALL",
+    "FOCUS": "FOCUS",
+    "FOCUS_TARGET": "FOCUS",
+    "HUNT": "FOCUS",
+    "KILL_TARGET": "FOCUS",
+    "ATTACK_TARGET": "FOCUS",
+    "AVOID_BOSS": "AVOID_BOSS",
+    "NO_BOSS": "AVOID_BOSS",
+    "SKIP_BOSS": "AVOID_BOSS",
+    "AVOID_BOSSES": "AVOID_BOSS",
+    "AVOID_TARGET": "AVOID_TARGET",
+    "AVOID": "AVOID_TARGET",
+    "SPARE": "AVOID_TARGET",
+    "IGNORE_TARGET": "AVOID_TARGET",
+}
+
+
+def _parse_tactics_value(value: str) -> tuple[str, str] | None:
+    """Parse ``[TACTICS: Rule (| TargetName)]`` into ``(canonical_rule, target_name)``."""
+    cleaned = _unquote(value)
+    if not cleaned:
+        return None
+    parts = [p.strip() for p in cleaned.split("|") if p.strip()]
+    if len(parts) == 1 and "/" in cleaned:
+        parts = [p.strip() for p in cleaned.split("/") if p.strip()]
+    if len(parts) == 1 and "," in cleaned:
+        parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+    if len(parts) == 1 and ":" in cleaned:
+        parts = [p.strip() for p in cleaned.split(":", 1) if p.strip()]
+
+    raw_rule = parts[0]
+    target = parts[1].strip("\"' ") if len(parts) >= 2 else ""
+
+    # Also support space-separated "KO_TARGET Dalinsia Snowhunter" or "FOCUS Dalinsia"
+    if not target and " " in raw_rule:
+        head, tail = raw_rule.split(" ", 1)
+        head_key = re.sub(r"[\s\-]+", "_", head.strip().upper())
+        if head_key in _TACTICS_RULE_MAP and _TACTICS_RULE_MAP[head_key] in (
+            "KO_TARGET",
+            "FOCUS",
+            "AVOID_TARGET",
+        ):
+            raw_rule = head
+            target = tail.strip("\"' ")
+
+    rule_key = re.sub(r"[\s\-]+", "_", raw_rule.strip().upper())
+    canonical = _TACTICS_RULE_MAP.get(rule_key)
+    if canonical is None:
+        return None
+
+    # Bare [TACTICS: KO] without a target name defaults to KO_NAMED; bare [TACTICS: AVOID] defaults to AVOID_BOSS
+    if canonical == "KO_TARGET" and not target:
+        canonical = "KO_NAMED"
+    elif canonical == "AVOID_TARGET" and not target:
+        canonical = "AVOID_BOSS"
+    elif canonical == "FOCUS" and not target:
+        return None
+    elif canonical in ("LETHAL", "KO_NAMED", "KO_ALL", "AVOID_BOSS"):
+        target = ""
+
+    return (canonical, target)
+
+
 def build_system_prompt(
     thrall: ThrallRecord,
     event_prompt: str,
@@ -338,6 +441,12 @@ def build_system_prompt(
     else:
         players_note = "None nearby"
     pose_clause = f" | ActivePose={thrall.active_pose}" if (dd_addon_active and thrall.active_pose) else ""
+    tactics_clause = (
+        f" | Tactics={thrall.combat_tactics}"
+        + (f" ({thrall.combat_tactics_target})" if thrall.combat_tactics_target else "")
+        if thrall.combat_tactics and thrall.combat_tactics != "LETHAL"
+        else ""
+    )
     mounted_clause = " | Mounted=On Horseback" if thrall.is_mounted else ""
     mounted_note = (
         "You are currently riding a horse alongside the player; stay in FOLLOW mode and do NOT emit "
@@ -394,6 +503,15 @@ def build_system_prompt(
             if _chat_mentions_landmark(clean_event)
             else ""
         )
+        tactics_tags = (
+            "  [TACTICS: LETHAL | KO_NAMED | KO_TARGET | Name | KO_ALL | FOCUS | Name | AVOID_BOSS | AVOID | Name] "
+            "(instant real-time combat reflex: auto-swap to Truncheon for Named T4 or a specific target, focus an enemy, or avoid 3-skull bosses)\n"
+            if (
+                (thrall.combat_tactics and thrall.combat_tactics != "LETHAL")
+                or _chat_mentions_combat(clean_event)
+            )
+            else ""
+        )
         recipe_line = f"{recipe_hint.strip()}\n" if recipe_hint.strip() else ""
         system_block = (
             "[SYSTEM CONTEXT — CONAN EXILES]\n"
@@ -401,7 +519,7 @@ def build_system_prompt(
             f"State: Mode={thrall.mode.value} | Loc={location_label} {thrall.current_pos.format_short()} "
             f"| Travel={travel_status} | Weapon={thrall.equipped_weapon} "
             f"| Inv={inv_str} | NearbyObjects={objects_str}{pose_clause}{mounted_clause} "
-            f"| Stance={thrall.combat_target} | Time={time_of_day} "
+            f"| Stance={thrall.combat_target}{tactics_clause} | Time={time_of_day} "
             f"| Players={players_note} | Companions={nearby_str}\n"
             f"{mounted_note}"
             f"{landmarks_line}"
@@ -417,6 +535,7 @@ def build_system_prompt(
             f"{gather_tags}"
             f"{craft_tags}"
             f"{mark_tags}"
+            f"{tactics_tags}"
             "  [EQUIP: WeaponOrTool] | [UNDRESS] / [UNEQUIP: SlotOrItem (| Partner)] | [DRESS] / [DRESS: Item (| Partner)] | [TARGET: Hostile|Passive|Clear]\n"
             "Only include tags you want to perform. Sit/bed/device poses auto-walk to an unoccupied seat/bed/device near the player if one is nearby.\n"
             "[END SYSTEM CONTEXT]\n\n"
@@ -560,6 +679,7 @@ def parse_action_response(
     move_target: Position | str | None = None
     equip_item: str | None = None
     combat_target: str | None = None
+    tactics: tuple[str, str] | None = None
     use_object: str | None = None
     emote: str | None = None
     pose: str | None = None
@@ -603,6 +723,10 @@ def parse_action_response(
             equip_item = value
         elif tag == "TARGET":
             combat_target = _TARGET_MAP.get(value.upper(), value)
+        elif tag in ("TACTICS", "TACTIC", "COMBAT_TACTICS", "ORDERS"):
+            parsed_tactics = _parse_tactics_value(value)
+            if parsed_tactics is not None:
+                tactics = parsed_tactics
         elif tag == "USE":
             use_object = value
         elif tag == "EMOTE":
@@ -677,6 +801,7 @@ def parse_action_response(
         move_target=move_target,
         equip_item=equip_item,
         combat_target=combat_target,
+        tactics=tactics,
         use_object=use_object,
         emote=emote,
         pose=pose,

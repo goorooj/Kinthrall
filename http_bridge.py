@@ -91,6 +91,11 @@ def format_command_as_line(cmd: OutboxCommand) -> str:
     if ctype == "SET_TARGET":
         return "|".join(["SET_TARGET", tid, _clean_field(p.get("target", "Hostile"))])
 
+    if ctype == "SET_TACTICS":
+        rule = _clean_field(p.get("rule", "LETHAL")).upper() or "LETHAL"
+        target = _clean_field(p.get("target", "")) or "NONE"
+        return "|".join(["SET_TACTICS", tid, rule, target])
+
     if ctype == "USE_OBJECT":
         return "|".join(["USE_OBJECT", tid, _clean_field(p.get("object", ""))])
 

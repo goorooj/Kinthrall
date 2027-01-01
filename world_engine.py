@@ -152,6 +152,9 @@ class WorldEngine:
         self._player_positions: dict[str, tuple[str, Position, float]] = {}
         self._player_pos_ttl_sec: float = 300.0
         self._last_task_callback_ts: dict[str, float] = {}
+        self._last_combat_alert_ts: dict[str, float] = {}
+        self._last_combat_alert_sig: dict[str, str] = {}
+        self._low_hp_alerted_until: dict[str, float] = {}
         # Serialize CLIENT_LOCAL Kindroid requests per owner so UE5's single-slot
         # AC_KindroidPlayer.PendingLocalThrallID can never be overwritten mid-flight
         # and swap replies between two local-only Kins (e.g. Krogan & Ylva).
@@ -290,10 +293,9 @@ class WorldEngine:
             exclude_kin_id=thrall.kin_id,
             only_online=True,
         )
-        nearby_descriptions = [
-            self._format_companion_spatial(thrall, peer)
-            for peer, _ in nearby_pairs[:6]
-        ]
+        nearby_descriptions = self._format_nearby_companions_list(
+            thrall, [peer for peer, _ in nearby_pairs[:6]]
+        )
         loc_desc = self.locations.describe_position(
             thrall.current_pos, owner_id=thrall.owner_steam_id
         )
@@ -667,6 +669,15 @@ class WorldEngine:
                 p.get("combat_target")
                 or (base_record.combat_target if base_record else "Hostile")
             ),
+            combat_tactics=str(
+                p.get("combat_tactics")
+                or (base_record.combat_tactics if base_record else "LETHAL")
+            ).upper(),
+            combat_tactics_target=str(
+                p.get("combat_tactics_target")
+                if "combat_tactics_target" in p
+                else (base_record.combat_tactics_target if base_record else "")
+            ).strip(),
             nearby_players_count=int(
                 p.get(
                     "nearby_players_count",
@@ -849,6 +860,17 @@ class WorldEngine:
                         payload={"slots": self.config.thrall_inventory_slots},
                     )
                 )
+            if thrall.combat_tactics and thrall.combat_tactics != "LETHAL":
+                sync_batch.append(
+                    OutboxCommand(
+                        command_type="SET_TACTICS",
+                        thrall_id=thrall.thrall_id,
+                        payload={
+                            "rule": thrall.combat_tactics,
+                            "target": thrall.combat_tactics_target,
+                        },
+                    )
+                )
             await self.ipc_bridge.emit_for_thrall(thrall, sync_batch)
             logger.info(
                 "Emitted SPAWN_OR_TELEPORT for %s at %s (mode=%s, weapon=%s)",
@@ -864,12 +886,15 @@ class WorldEngine:
         message: str,
         *,
         direct_address_only: bool = False,
+        speaker_owner_id: str = "",
     ) -> list[ThrallRecord]:
         """Narrow multi-Kin ``PLAYER_CHAT`` when the player clearly addresses one Kin by name.
 
         1. Direct opening address (e.g. ``"Ashley, hug Clara"`` or ``"Hey Clara: ..."``):
            routes to the directly addressed Kin first unless multiple Kins are jointly
            addressed at the opening (e.g. ``"Ashley and Clara, ..."``).
+           If multiple Kins share the exact same name and *speaker_owner_id* matches
+           exactly one of them, prefers the speaking player's own Kin.
         2. Single-name mention anywhere in the sentence (only when *direct_address_only*
            is False, e.g. ``"Can Ashley kneel?"``): routes only to that named Kin.
         3. Otherwise returns *recipients* unchanged so group chat still reaches everyone.
@@ -886,6 +911,19 @@ class WorldEngine:
             if len(first) >= 3 and first.lower() != full.lower():
                 tokens.append(first)
             return tokens
+
+        def _disambiguate_same_name(hits: list[ThrallRecord]) -> list[ThrallRecord]:
+            if len(hits) <= 1 or not speaker_owner_id.strip():
+                return hits
+            distinct_names = {r.thrall_name.strip().lower() for r in hits}
+            if len(distinct_names) == 1:
+                owned = [
+                    r for r in hits
+                    if r.owner_steam_id.strip() == speaker_owner_id.strip()
+                ]
+                if len(owned) == 1:
+                    return owned
+            return hits
 
         # 1. Check direct opening address (e.g. "Ashley, ...", "Hey Ashley ...")
         prefix_re = r"^\s*(?:(?:hey|hi|hello|yo|ok|okay|please|bitte|hallo|du|sag\s+mal)\b[\s,!.:-]*)*"
@@ -906,8 +944,10 @@ class WorldEngine:
                     direct_hits.append(rec)
                     break
 
-        if len(direct_hits) == 1 and not joint_address:
-            return direct_hits
+        if not joint_address:
+            direct_hits = _disambiguate_same_name(direct_hits)
+            if len(direct_hits) == 1:
+                return direct_hits
 
         if direct_address_only or joint_address:
             return recipients
@@ -920,6 +960,7 @@ class WorldEngine:
                     mentioned.append(rec)
                     break
 
+        mentioned = _disambiguate_same_name(mentioned)
         if len(mentioned) == 1:
             return mentioned
 
@@ -987,6 +1028,7 @@ class WorldEngine:
             )
             return
 
+        speaker_owner_id = str(p.get("owner_steam_id") or p.get("owner_id") or "").strip()
         if self.config.name_directed_chat:
             if explicit_id and len(recipients) == 1:
                 target = recipients[0]
@@ -999,7 +1041,10 @@ class WorldEngine:
                 if nearby_peers:
                     cohort = [target] + [peer for peer, _ in nearby_peers]
                     selected = self._select_name_directed_recipients(
-                        cohort, message, direct_address_only=True
+                        cohort,
+                        message,
+                        direct_address_only=True,
+                        speaker_owner_id=speaker_owner_id,
                     )
                     if target not in selected:
                         # Still keep target's metadata fresh, just don't talk over the addressed Kin
@@ -1019,7 +1064,11 @@ class WorldEngine:
                         )
                         return
             elif len(recipients) > 1:
-                selected = self._select_name_directed_recipients(recipients, message)
+                selected = self._select_name_directed_recipients(
+                    recipients,
+                    message,
+                    speaker_owner_id=speaker_owner_id,
+                )
                 if len(selected) < len(recipients):
                     skipped = [r.thrall_name for r in recipients if r not in selected]
                     logger.info(
@@ -1455,22 +1504,122 @@ class WorldEngine:
             return
 
         p = event.payload
-        attacker = str(p.get("attacker", "Unknown enemy"))
-        hp_pct = p.get("hp_percent", p.get("hp"))
-        enemies = p.get("nearby_enemies", [])
-        details = str(p.get("details", "")).strip()
+        if "inventory" in p:
+            thrall.inventory = self._parse_inventory_items(p["inventory"])
+        if "equipped_weapon" in p and p["equipped_weapon"]:
+            thrall.equipped_weapon = str(p["equipped_weapon"])
+        if "nearby_players_count" in p:
+            thrall.nearby_players_count = max(0, int(p["nearby_players_count"]))
+        pos_data = p.get("current_pos") or p.get("pos")
+        if isinstance(pos_data, dict):
+            try:
+                thrall.current_pos = Position.model_validate(pos_data)
+            except Exception:
+                pass
 
-        parts = [f"[COMBAT ALERT]: Under attack by {attacker}."]
-        if hp_pct is not None:
-            parts.append(f"Current HP: {hp_pct}%.")
-        if enemies:
-            parts.append(f"Nearby hostiles: {', '.join(str(e) for e in enemies)}.")
-        if details:
-            parts.append(details)
-        parts.append("React in character and choose weapon/target/stance if needed.")
+        alert_kind = str(p.get("alert_kind", p.get("kind", ""))).strip().upper()
+        attacker = str(p.get("attacker", "")).strip()
+        raw_hp = p.get("hp_percent", p.get("hp"))
+        hp_pct: float | None = None
+        if raw_hp is not None:
+            try:
+                hp_pct = float(raw_hp)
+            except (TypeError, ValueError):
+                hp_pct = None
+
+        raw_enemies = p.get("nearby_enemies", [])
+        if isinstance(raw_enemies, str):
+            enemies = [e.strip() for e in raw_enemies.split(",") if e.strip()]
+        elif isinstance(raw_enemies, list):
+            enemies = [str(e).strip() for e in raw_enemies if str(e).strip()]
+        else:
+            enemies = []
+        details = str(p.get("details", "")).strip()
 
         thrall.last_active_ts = now
         self.registry.save()
+
+        if not self.config.enable_combat_alerts or not thrall.is_online:
+            return
+
+        # Classify urgency so Boss/Named sightings and Low-HP emergencies aren't swallowed
+        # by normal hit-throttling, while repeated hits in the same brawl stay calm.
+        enemies_blob = " ".join([attacker, *enemies, details]).upper()
+        is_low_hp = alert_kind == "LOW_HP" or (
+            hp_pct is not None and hp_pct <= self.config.combat_low_hp_threshold
+        )
+        is_priority_sighting = alert_kind in ("BOSS_SPOTTED", "NAMED_SPOTTED") or any(
+            marker in enemies_blob for marker in ("[BOSS]", "[3-SKULL]", "[T4", "[NAMED")
+        )
+        sig = f"{alert_kind}|{attacker.lower()}|{','.join(sorted(e.lower() for e in enemies[:6]))}"
+        last_ts = self._last_combat_alert_ts.get(thrall.thrall_id, 0.0)
+        last_sig = self._last_combat_alert_sig.get(thrall.thrall_id, "")
+        elapsed = now - last_ts
+
+        allow_dispatch = False
+        if is_low_hp and now >= self._low_hp_alerted_until.get(thrall.thrall_id, 0.0):
+            allow_dispatch = True
+            self._low_hp_alerted_until[thrall.thrall_id] = now + 60.0
+        elif is_priority_sighting and sig != last_sig and elapsed >= 8.0:
+            allow_dispatch = True
+        elif elapsed >= self.config.combat_alert_cooldown_sec:
+            allow_dispatch = True
+
+        if not allow_dispatch:
+            logger.debug(
+                "Throttled COMBAT_ALERT for %s (elapsed=%.1fs, sig=%r)",
+                thrall.thrall_name,
+                elapsed,
+                sig,
+            )
+            return
+
+        self._last_combat_alert_ts[thrall.thrall_id] = now
+        self._last_combat_alert_sig[thrall.thrall_id] = sig
+
+        if alert_kind in ("SPOTTED", "BOSS_SPOTTED", "NAMED_SPOTTED"):
+            lead = (
+                f"[COMBAT ALERT — ENEMIES SPOTTED AHEAD]: {attacker or 'Hostiles'} detected nearby."
+            )
+        elif is_low_hp:
+            lead = f"[COMBAT ALERT — LOW HP]: Wounded while fighting {attacker or 'enemies'}!"
+        else:
+            lead = f"[COMBAT ALERT]: Under attack by {attacker or 'Unknown enemy'}."
+
+        parts = [lead]
+        if hp_pct is not None:
+            parts.append(f"Your HP: {hp_pct:.0f}%.")
+        if enemies:
+            parts.append(f"Nearby hostiles: {', '.join(enemies[:8])}.")
+        if details:
+            parts.append(details)
+
+        caster_style = (
+            get_caster_style((thrall.equipped_weapon, *thrall.inventory))
+            if self.songweaver_addon_active
+            else None
+        )
+        magic_clause = (
+            " or sing a spell ([SING: ...], e.g. heal/sleep/lightning)"
+            if caster_style is not None
+            else ""
+        )
+        parts.append(
+            "Decide in character how to respond: swap weapon ([EQUIP: ...]), set stance "
+            "([TARGET: Hostile|Passive|Clear]), set real-time combat rules "
+            "([TACTICS: LETHAL | KO_NAMED | KO_TARGET | Name | FOCUS | Name | AVOID_BOSS])"
+            f"{magic_clause}, or warn your allies."
+        )
+
+        self.enqueue_prompt(thrall.thrall_id, " ".join(parts), source="combat_alert")
+        logger.info(
+            "Queued COMBAT_ALERT (%s) for %s: attacker=%r hp=%s enemies=%r",
+            alert_kind or "COMBAT",
+            thrall.thrall_name,
+            attacker,
+            f"{hp_pct:.0f}%" if hp_pct is not None else "?",
+            enemies[:4],
+        )
 
     async def _handle_task_event(self, event: InboxEvent, now: float) -> None:
         """Handle autonomous task lifecycle callbacks (ARRIVED / GATHER_COMPLETE) from UE5."""
@@ -1785,7 +1934,20 @@ class WorldEngine:
             sorted(self.active_addons),
         )
 
-    def _format_companion_spatial(self, observer: ThrallRecord, peer: ThrallRecord) -> str:
+    @staticmethod
+    def _short_owner_label(owner_steam_id: str) -> str:
+        clean = owner_steam_id.strip()
+        if not clean:
+            return "another player"
+        return clean.split("#", 1)[0].strip() or clean
+
+    def _format_companion_spatial(
+        self,
+        observer: ThrallRecord,
+        peer: ThrallRecord,
+        *,
+        disambiguate_name: bool = False,
+    ) -> str:
         """Format a peer Kin with 3D distance, compass bearing, floor delta, and landmark."""
         lm = self.locations.nearest_personal_landmark(
             peer.current_pos, owner_id=observer.owner_steam_id
@@ -1793,7 +1955,32 @@ class WorldEngine:
         rel = describe_relative_position(
             observer.current_pos, peer.current_pos, landmark_label=lm
         )
+        if disambiguate_name:
+            if peer.owner_steam_id and peer.owner_steam_id != observer.owner_steam_id:
+                owner_tag = f"{self._short_owner_label(peer.owner_steam_id)}'s Kin"
+            else:
+                owner_tag = "other Kin"
+            return f"{peer.thrall_name} ({owner_tag}, {rel})"
         return f"{peer.thrall_name} ({rel})"
+
+    def _format_nearby_companions_list(
+        self, observer: ThrallRecord, peers: list[ThrallRecord]
+    ) -> list[str]:
+        """Format nearby companions, tagging owner whenever two Kins share the same name."""
+        name_counts: dict[str, int] = {}
+        obs_norm = observer.thrall_name.strip().lower()
+        name_counts[obs_norm] = 1
+        for peer in peers:
+            pn = peer.thrall_name.strip().lower()
+            name_counts[pn] = name_counts.get(pn, 0) + 1
+        return [
+            self._format_companion_spatial(
+                observer,
+                peer,
+                disambiguate_name=(name_counts.get(peer.thrall_name.strip().lower(), 0) > 1),
+            )
+            for peer in peers
+        ]
 
     def _record_player_pos(self, player_name: str, pos: Position, now: float) -> None:
         clean = player_name.strip()
@@ -1843,6 +2030,8 @@ class WorldEngine:
             cleaned,
             exclude_thrall_id=thrall.thrall_id,
             exclude_kin_id=thrall.kin_id,
+            origin=thrall.current_pos,
+            prefer_owner=thrall.owner_steam_id,
         )
         if target_kin is not None:
             return target_kin.thrall_name, target_kin.current_pos.model_copy()
@@ -2011,12 +2200,23 @@ class WorldEngine:
         *,
         exclude_thrall_id: str = "",
         exclude_kin_id: str = "",
+        origin: Position | None = None,
+        prefer_owner: str = "",
     ) -> ThrallRecord | None:
-        """Resolve a registered online Kin by character name (exact or prefix/substring)."""
+        """Resolve a registered online Kin by character name, disambiguating duplicates.
+
+        When multiple players own Kins with the same name, ranks candidates by:
+        1. Exact name match over partial substring match,
+        2. Within local chat range (``kin_chat_radius_units``) over distant Kins,
+        3. Same ``owner_steam_id`` as the caller,
+        4. Shortest 3D distance from *origin*.
+        """
         q = name_query.strip().lower()
         if not q or q == "nearest":
             return None
-        partial: ThrallRecord | None = None
+        owner_norm = prefer_owner.strip()
+        local_radius = self.config.kin_chat_radius_units
+        candidates: list[tuple[tuple[int, int, int, float], ThrallRecord]] = []
         for rec in self.registry.all():
             if rec.thrall_id == exclude_thrall_id or rec.kin_id == exclude_kin_id:
                 continue
@@ -2024,10 +2224,19 @@ class WorldEngine:
                 continue
             rn = rec.thrall_name.strip().lower()
             if rn == q:
-                return rec
-            if partial is None and (q in rn or rn in q):
-                partial = rec
-        return partial
+                exact_rank = 0
+            elif q in rn or rn in q:
+                exact_rank = 1
+            else:
+                continue
+            dist = origin.distance_to(rec.current_pos) if origin is not None else 0.0
+            local_rank = 0 if (origin is None or dist <= local_radius) else 1
+            owner_rank = 0 if (owner_norm and rec.owner_steam_id.strip() == owner_norm) else 1
+            candidates.append(((exact_rank, local_rank, owner_rank, dist), rec))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda pair: pair[0])
+        return candidates[0][1]
 
     def _clear_partner_link(self, thrall: ThrallRecord) -> ThrallRecord | None:
         """Clear reciprocal partner pose state if *thrall* was paired with another Kin."""
@@ -2256,6 +2465,8 @@ class WorldEngine:
                         partner_name,
                         exclude_thrall_id=thrall.thrall_id,
                         exclude_kin_id=thrall.kin_id,
+                        origin=thrall.current_pos,
+                        prefer_owner=thrall.owner_steam_id,
                     )
                     if p_kin is not None:
                         p_lm = self.locations.nearest_personal_landmark(
@@ -2302,6 +2513,8 @@ class WorldEngine:
                 partner_name,
                 exclude_thrall_id=thrall.thrall_id,
                 exclude_kin_id=thrall.kin_id,
+                origin=thrall.current_pos,
+                prefer_owner=thrall.owner_steam_id,
             )
             if partner_kin is not None and partner_kin.is_online:
                 self._notify_kin_partner_equip(thrall, partner_kin, label or "an item")
@@ -2584,6 +2797,7 @@ class WorldEngine:
                 action.move_target,
                 action.equip_item,
                 action.combat_target,
+                action.tactics,
                 action.use_object,
                 action.emote,
                 action.pose,
@@ -2601,13 +2815,14 @@ class WorldEngine:
             )
         ):
             logger.info(
-                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r unequip=%r dress=%r sing=%r gather=%r craft=%r store=%r take=%r",
+                "Parsed actions for %s (%s): mode=%s move=%r equip=%r target=%r tactics=%r use=%r emote=%r pose=%r arms=%r face=%r partner=%r equip_on=%r unequip=%r dress=%r sing=%r gather=%r craft=%r store=%r take=%r",
                 thrall.thrall_name,
                 thrall.thrall_id,
                 action.mode.value if action.mode else None,
                 action.move_target,
                 action.equip_item,
                 action.combat_target,
+                action.tactics,
                 action.use_object,
                 action.emote,
                 action.pose,
@@ -2654,6 +2869,8 @@ class WorldEngine:
                             uq,
                             exclude_thrall_id=thrall.thrall_id,
                             exclude_kin_id=thrall.kin_id,
+                            origin=thrall.current_pos,
+                            prefer_owner=thrall.owner_steam_id,
                         )
                         if named_kin is not None:
                             uq, ut = "ALL", named_kin.thrall_name
@@ -2686,6 +2903,8 @@ class WorldEngine:
                         target_unequip,
                         exclude_thrall_id=thrall.thrall_id,
                         exclude_kin_id=thrall.kin_id,
+                        origin=thrall.current_pos,
+                        prefer_owner=thrall.owner_steam_id,
                     )
                     if target_kin is not None:
                         outbox_cmds.append(
@@ -2720,6 +2939,8 @@ class WorldEngine:
                             dq_clean,
                             exclude_thrall_id=thrall.thrall_id,
                             exclude_kin_id=thrall.kin_id,
+                            origin=thrall.current_pos,
+                            prefer_owner=thrall.owner_steam_id,
                         )
                         if named_kin is not None:
                             dq_clean, dt = "ALL", named_kin.thrall_name
@@ -2747,6 +2968,8 @@ class WorldEngine:
                         target_dress,
                         exclude_thrall_id=thrall.thrall_id,
                         exclude_kin_id=thrall.kin_id,
+                        origin=thrall.current_pos,
+                        prefer_owner=thrall.owner_steam_id,
                     )
                     if target_kin is not None:
                         outbox_cmds.append(
@@ -2839,6 +3062,18 @@ class WorldEngine:
                     command_type="SET_TARGET",
                     thrall_id=thrall.thrall_id,
                     payload={"target": action.combat_target},
+                )
+            )
+
+        if action.tactics is not None:
+            t_rule, t_target = action.tactics
+            thrall.combat_tactics = t_rule
+            thrall.combat_tactics_target = t_target
+            outbox_cmds.append(
+                OutboxCommand(
+                    command_type="SET_TACTICS",
+                    thrall_id=thrall.thrall_id,
+                    payload={"rule": t_rule, "target": t_target},
                 )
             )
 
@@ -3233,6 +3468,8 @@ class WorldEngine:
                             partner_name,
                             exclude_thrall_id=thrall.thrall_id,
                             exclude_kin_id=thrall.kin_id,
+                            origin=thrall.current_pos,
+                            prefer_owner=thrall.owner_steam_id,
                         )
                         if (
                             partner_kin is not None
@@ -3495,10 +3732,14 @@ class WorldEngine:
                     if thrall.last_chat_player_name:
                         ally_names.insert(0, thrall.last_chat_player_name)
 
+                    effective_song = raw_song
+                    if thrall.combat_tactics in ("KO_NAMED", "KO_TARGET", "KO_ALL"):
+                        cap_who = thrall.combat_tactics_target or "named thralls"
+                        effective_song = f"{raw_song} (non-lethal: protect/knock out {cap_who}, avoid lethal AoE)"
                     kin_spell_outcome = await self.songweaver.adjudicate_song(
                         caster_key=caster_key,
                         caster_name=thrall.thrall_name,
-                        song_query=raw_song,
+                        song_query=effective_song,
                         caster_style=caster_style,
                         location_label=self.locations.describe_position(
                             thrall.current_pos, owner_id=thrall.owner_steam_id
@@ -3764,9 +4005,16 @@ class WorldEngine:
             listener.conversation_turns[speaker.thrall_id] = next_turns
             dirty = True
 
+            speaker_label = speaker.thrall_name
+            if speaker.thrall_name.strip().lower() == listener.thrall_name.strip().lower():
+                if speaker.owner_steam_id and speaker.owner_steam_id != listener.owner_steam_id:
+                    speaker_label = f"{speaker.thrall_name} ({self._short_owner_label(speaker.owner_steam_id)}'s Kin)"
+                else:
+                    speaker_label = f"{speaker.thrall_name} (other Kin)"
+
             if partner_scene_note is not None and partner_scene_note[0] == listener.thrall_id:
                 prompt = (
-                    f'[Nearby companion {speaker.thrall_name} moves close, starts a 2-actor scene '
+                    f'[Nearby companion {speaker_label} moves close, starts a 2-actor scene '
                     f'"{partner_scene_note[1]}" with you, and says]: {chat_text}'
                 )
             elif abs(listener.current_pos.z - speaker.current_pos.z) >= FLOOR_HEIGHT_DIFF_UNITS:
@@ -3776,9 +4024,9 @@ class WorldEngine:
                 rel = describe_relative_position(
                     listener.current_pos, speaker.current_pos, landmark_label=spk_lm
                 )
-                prompt = f"[Companion {speaker.thrall_name} ({rel}) calls out]: {chat_text}"
+                prompt = f"[Companion {speaker_label} ({rel}) calls out]: {chat_text}"
             else:
-                prompt = f"[Nearby companion {speaker.thrall_name} says]: {chat_text}"
+                prompt = f"[Nearby companion {speaker_label} says]: {chat_text}"
             self.enqueue_prompt(listener.thrall_id, prompt, source="kin_chat")
             forwarded_to.append(listener.thrall_id)
             logger.info(
@@ -3913,9 +4161,12 @@ class WorldEngine:
                 exclude_kin_id=thrall.kin_id,
                 only_online=True,
             )
+            nearby_formatted = self._format_nearby_companions_list(
+                thrall, [peer for peer, _ in nearby_pairs[:6]]
+            )
             nearby_str = (
-                ", ".join(self._format_companion_spatial(thrall, peer) for peer, _ in nearby_pairs[:6])
-                if nearby_pairs
+                ", ".join(nearby_formatted)
+                if nearby_formatted
                 else "no other companions"
             )
 

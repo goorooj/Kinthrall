@@ -58,6 +58,9 @@ class BridgeConfig:
     allow_furniture_pose_snap: bool = True
     allow_autonomous_task_callbacks: bool = True
     task_callback_cooldown_sec: float = 15.0
+    enable_combat_alerts: bool = True
+    combat_alert_cooldown_sec: float = 30.0
+    combat_low_hp_threshold: float = 35.0
 
     # Optional comma-separated addon IDs to pre-enable (e.g. "devious_desires,songweaver")
     enabled_addons: tuple[str, ...] = ()
@@ -174,6 +177,16 @@ class BridgeConfig:
             in ("1", "true", "yes", "on"),
             task_callback_cooldown_sec=float(
                 os.getenv("TASK_CALLBACK_COOLDOWN_SEC", "15.0")
+            ),
+            enable_combat_alerts=os.getenv("ENABLE_COMBAT_ALERTS", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            combat_alert_cooldown_sec=float(
+                os.getenv("COMBAT_ALERT_COOLDOWN_SEC", "30.0")
+            ),
+            combat_low_hp_threshold=float(
+                os.getenv("COMBAT_LOW_HP_THRESHOLD", "35.0")
             ),
             enabled_addons=tuple(
                 a.strip().lower()

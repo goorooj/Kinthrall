@@ -97,6 +97,8 @@ class ThrallRecord(BaseModel):
     active_partner_name: str = ""
     last_chat_player_name: str = ""
     combat_target: str = CombatTargetPolicy.HOSTILE.value
+    combat_tactics: str = "LETHAL"
+    combat_tactics_target: str = ""
     nearby_players_count: int = 0
     is_mounted: bool = False
     conversation_turns: dict[str, int] = Field(default_factory=dict)
@@ -118,6 +120,7 @@ class ActionCommand(BaseModel):
     move_target: Position | str | None = None
     equip_item: str | None = None
     combat_target: str | None = None
+    tactics: tuple[str, str] | None = None
     use_object: str | None = None
     emote: str | None = None
     pose: str | None = None
@@ -176,6 +179,7 @@ OutboxCommandType = Literal[
     "EQUIP_WEAPON",
     "WARDROBE",
     "SET_TARGET",
+    "SET_TACTICS",
     "USE_OBJECT",
     "PLAY_EMOTE",
     "PLAY_POSE",
